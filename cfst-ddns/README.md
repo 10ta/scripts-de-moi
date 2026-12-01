@@ -44,9 +44,10 @@ Which CDN edge IP is fast depends on your ISP's routing and the time of day, and
 - **Three levels of work** — usually only the current IP is checked; the shortlist is re-tested when it degrades; a full scan runs once a day before the evening peak.
 - **Peak-aware schedule** — checks every 30 min during peak hours and every 2 h otherwise, plus fixed re-tests at peak (`POOL_AT`).
 - **Learns across days** — ranks by the median of recent same-period results and always re-tests the IPs that held up best at peak.
-- **Download, upload or latency** — rank by `RANK_BY` (latency ranks loss first); a new IP must beat the current one by `SWITCH_MARGIN`, and no result or an API error never changes the record.
+- **Download, upload, latency or mixed** — rank by `RANK_BY` (latency ranks loss first; mixed ranks by the weaker direction); a new IP must beat the current one by `SWITCH_MARGIN`, and no result or an API error never changes the record.
 - **Seeds** — public "preferred IP" domains and pages are re-tested on your line and tracked against the official scan (`stats`).
-- **Several CDNs** — each target in `TARGETS` keeps its own record, shortlist and schedule; CloudFront and Fastly IP lists are built in.
+- **Instances** — each instance in `INSTANCES` picks a CDN, a ranking and a record, with its own shortlist and schedule; instances on one CDN share history and the full scan. CloudFront and Fastly IP lists are built in.
+- **Current IP always reported** — every message and Sonde report carries the live record's latency, loss, download and upload, with the age of any value not measured this round.
 - **Switch from Telegram** — `/pool` lists each shortlist with buttons; a tap switches and holds that IP for `MANUAL_HOLD` minutes.
 
 ## 🚀 Quick Start
@@ -76,7 +77,8 @@ Fill in `CF_API_TOKEN`, `CF_ZONE_ID` and `CF_RECORD_NAME`, then start one full s
 
 ### What `install.sh` changes
 
-- Creates the user `cfst-ddns` with fixed UID 950 (`CFST_UID=951 ./install.sh` to pick another).
+- Creates the user `cfst-ddns` with a fixed UID: asked on first install (default 950), saved as `CFST_UID` in the env file; later runs change the user to match it.
+- Warns when the sing-box TUN `exclude_uid` lacks that UID (it never edits the sing-box config).
 - Installs `cfst` and the script to `/opt/cfst-ddns/`, units to `/etc/systemd/system/`.
 - Copies `cfst-ddns.env.example` to `/etc/cfst-ddns.env` on first install only.
 - Set `GH_PROXY=https://<your-mirror>/` if GitHub downloads are slow; `UPDATE_CFST=1` re-downloads cfst.
@@ -139,18 +141,21 @@ Settings live in `/etc/cfst-ddns.env`. The full commented list is [`cfst-ddns.en
 | `CF_API_TOKEN` | ✅ | — | Token with DNS edit on the zone |
 | `CF_ZONE_ID` | ✅ | — | Zone ID |
 | `CF_RECORD_NAME` | ✅ | — | Dedicated record to overwrite, e.g. `cf.example.com` |
-| `TARGETS` | ❌ | `cloudflare` | Space-separated CDNs, e.g. `"cloudflare cloudfront"` |
+| `INSTANCES` | ❌ | `TARGETS` | Space-separated instance names, e.g. `"cf-up cf-mix cft-down"`; unset = legacy `TARGETS` (default `cloudflare`) |
 | `TIMEZONE` | ❌ | `Asia/Taipei` | Time zone for the schedule and messages |
 | `FULL_AT` | ❌ | `18:30` | Daily full-scan time(s) |
 | `PEAK_HOURS` / `PEAK_EVERY` / `OFFPEAK_EVERY` | ❌ | `19-24` / `30` / `120` | Peak window and check intervals (min) |
-| `RANK_BY` | ❌ | `download` | `download`, `upload` or `latency` |
+| `RANK_BY` | ❌ | `download` | `download`, `upload`, `latency` or `mixed` (both directions, weaker one ranks) |
+| `MIX_DT` | ❌ | `-dt` in `CFST_ARGS` | Download seconds per IP in `mixed` |
+| `PROBE_SECONDS` | ❌ | `2` | Seconds to probe directions of the current IP not measured this round; 0 = show the last value |
+| `LAT_SANE` | ❌ | `2` | Median latency (ms) below which tests are treated as intercepted by a local proxy |
 | `LATENCY_SPLIT` / `PICK_PER_GROUP` | ❌ | `0` / `5` | Latency split (ms) and shortlist size per group |
 | `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | Floor (MB/s), switch margin (%), health ratio (%) |
 | `SPEED_TOLERANCE` | ❌ | `0` | Within this % of the fastest, prefer lower loss, then lower latency |
 | `FULL_MIN_GAP` | ❌ | `120` | Minutes between full scans after a failed one or a failed shortlist |
 | `POOL_AT` | ❌ | — | Daily time(s) to re-test the shortlist regardless of health, e.g. `"20:00 22:00"` |
 | `RETEST_PINGS` | ❌ | `0` | Latency probes per IP in checks, re-tests and full-scan candidates (`cfst -t`); 0 = cfst default 4 |
-| `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | Loss rate that fails a check; loss gap that wins a switch when `RANK_BY=latency` |
+| `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | Loss rate that fails a check; loss gap that wins a switch when `RANK_BY=latency` or `mixed` |
 | `TRACK_DAYS` / `PROVEN_KEEP` | ❌ | `7` / `5` | Days of same-period results used for ranking; best peak IPs always re-tested |
 | `MANUAL_HOLD` | ❌ | `240` | Minutes a Telegram-chosen IP is kept |
 | `CFST_ARGS` | ❌ | `-tl 250` | Extra cfst flags; never `-f -o -p -dn -dd` |
@@ -160,7 +165,8 @@ Settings live in `/etc/cfst-ddns.env`. The full commented list is [`cfst-ddns.en
 | `TG_NOTIFY_CHECK` | ❌ | `off` | Also send a message when a check finds the current IP healthy |
 | `TG_CMD_BOT_TOKEN` | ❌ | `TG_BOT_TOKEN` | Separate bot for commands, if the main token is read elsewhere |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | Sonde panel reporting |
-| `<TARGET>_XXX` | ❌ | — | Per-target override, e.g. `CLOUDFRONT_RECORD_NAME` |
+| `CFST_UID` | ❌ | `950` | UID of the `cfst-ddns` user, read by `install.sh` / `update.sh` |
+| `<PREFIX>_XXX` | ❌ | — | Per-instance override; prefix = name in upper case, `-` → `_`. `<PREFIX>_CDN` and `<PREFIX>_RECORD_NAME` are needed for new names, e.g. `CF_UP_CDN=cloudflare` |
 
 ## 🔄 Update & Maintenance
 
@@ -173,7 +179,7 @@ cd /opt/scripts-de-moi
 
 ### Data & backup
 
-Config: `/etc/cfst-ddns.env` (600). Per-target state in `/var/lib/cfst-ddns/<target>/`: `pool.csv` (shortlist), `top.csv` (last ranking, used by `/pool`), `track.csv` (per-IP results for `TRACK_DAYS`), `state` (last runs, baseline, manual hold), `history.csv` (for `stats`), `colo.cache`, `cfst.log`.
+Config: `/etc/cfst-ddns.env` (600). Per-instance state in `/var/lib/cfst-ddns/<instance>/`: `pool.csv` (shortlist), `top.csv` (last ranking, used by `/pool`), `state` (last runs, baseline, manual hold), `history.csv` (for `stats`), `colo.cache`, `cfst.log`. Shared per CDN in `/var/lib/cfst-ddns/.shared/<cdn>/`: `track.csv` (per-IP results for `TRACK_DAYS`; an old per-target `track.csv` is imported once and renamed `.imported`) and `scan.csv` (last full-scan latencies, reused for 30 min).
 
 ### Logs
 
@@ -215,6 +221,9 @@ flowchart LR
 - **Re-testing never shrinks the shortlist** → IPs that are unreachable for one round stay until the next full scan.
 - **One measurement is noise** → every tested IP is logged to `track.csv`; ranking uses the median latency / speed and mean loss of the last `TRACK_DAYS` days in the same period (peak or off-peak), and the `PROVEN_KEEP` best peak IPs join every re-test. An IP that is unreachable now is never picked for its history.
 - **Upload legs care about loss** → with `RANK_BY=latency`, a lower loss rate (by `LOSS_MARGIN`) wins before latency is compared; `RETEST_PINGS` makes the loss rate fine enough to tell.
+- **Mixed ranks by the weaker direction** → each IP's download and upload are divided by the round's best in that direction and the smaller ratio is its score, so a fast-download, slow-upload IP cannot win.
+- **More instances, not more probes** → instances on one CDN reuse a full scan made by another instance in the last 30 minutes; only their own current IP, shortlist and seeds are probed again.
+- **Intercepted tests never touch DNS** → if the median latency is below `LAT_SANE` (a TUN that does not exclude the user answers in ~1 ms), the run fails, names the UID to exclude and logs nothing to history.
 - **Seeds must fall inside the CDN's official ranges** → a hijacked public domain cannot inject foreign IPs (unless `SEED_ALLOW_OUTSIDE=1`).
 - **Messages show the edge's colo code, not the IP** → Telegram and Sonde never carry IPs or domains.
 

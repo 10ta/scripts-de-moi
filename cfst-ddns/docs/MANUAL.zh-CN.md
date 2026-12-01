@@ -4,7 +4,8 @@
 
 在本地 Debian 上用 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)（cfst）找出最好的 CDN 节点 IP（Cloudflare，也支持 CloudFront、Fastly 等；可按下载速度、上传速度或延迟来选），并通过 Cloudflare DNS API 把它更新到自己域名的记录上，可通过 Telegram 发送简报。
 
-- 多个 CDN：`TARGETS` 里每个目标各自测速、各自更新一条记录；CloudFront、Fastly 内置官方 IP 列表来源
+- 实例：`INSTANCES` 里每个实例自己定测哪个 CDN、按什么选（下载 / 上传 / 延迟 / 双向短板）、更新哪条记录；同一个 CDN 的实例共用历史和全量扫描；CloudFront、Fastly 内置官方 IP 列表来源
+- 简报和 Sonde 每次都带当前解析 IP 的延迟、丢包、下载、上传，失败保留现有解析时也有
 - 种子：可以把公共优选域名、优选 IP 网页里的 IP 当作补充候选，和官方扫描一起在你的线路上重测，并统计谁更好
 - 三级流程：平时只**巡检**当前 IP，变差了才**复测榜单**，榜单都不行才**全量扫描**；全量每天只在晚高峰前做一次
 - 按时段调度：晚高峰巡检更密，其余时间稀疏；时间表、时区都在 env 里配置
@@ -52,7 +53,9 @@ IPv4 写 A 记录，IPv6 写 AAAA 记录。记录会被设为 **DNS only（灰�
 | `cfst-ddns-bot.service` | `/etc/systemd/system/` | 可选，常驻：收 Telegram 命令（`/pool` 看榜单、点按钮切换），默认不启用 |
 | `cfst-ddns.env.example` | `/etc/cfst-ddns.env` | 配置模板（首次安装时复制，之后不会覆盖） |
 
-运行时数据在 `/var/lib/cfst-ddns/<目标>/`（如 `cloudflare/`、`cloudfront/`）：`pool.csv`（榜单）、`origin.map`（榜单里每个 IP 的来源）、`history.csv`（每轮官方/种子最佳，`stats` 用）、`track.csv`（每个 IP 每次测到的延迟、丢包、速度，保留 `TRACK_DAYS` 天）、`top.csv`（最近一次排名，Telegram `/pool` 用）、`state`（上次全量/巡检/定时复测时间、当前 IP 的基准、手动保留）、`cfst.log`（cfst 原始输出）、`iplist.txt`（从官方地址下载的 IP 列表，仅 CloudFront 等）。
+运行时数据在 `/var/lib/cfst-ddns/<实例>/`（如 `cf-up/`、`cft-down/`；旧写法是 `cloudflare/`、`cloudfront/`）：`pool.csv`（榜单）、`origin.map`（榜单里每个 IP 的来源）、`history.csv`（每轮官方/种子最佳，`stats` 用）、`top.csv`（最近一次排名，Telegram `/pool` 用）、`state`（上次全量/巡检/定时复测时间、当前 IP 的基准、手动保留）、`cfst.log`（cfst 原始输出）、`iplist.txt`（从官方地址下载的 IP 列表，仅 CloudFront 等）。
+
+同一个 CDN 的实例共用 `/var/lib/cfst-ddns/.shared/<cdn>/`：`track.csv`（每个 IP 每次测到的延迟、丢包、下载、上传，保留 `TRACK_DAYS` 天，至少 1 天）、`scan.csv` / `scan.key`（最近一次全量扫描的延迟结果和是谁扫的）。旧版每个目标一份的 `track.csv` 第一次运行时导入（丢掉延迟低于 `LAT_SANE` 的假数据），原文件改名为 `track.csv.imported`。
 
 ## 安装
 
@@ -65,7 +68,8 @@ cd scripts-de-moi/cfst-ddns
 可选环境变量：
 
 - `GH_PROXY=https://你的反代前缀/`：GitHub 下载慢时使用
-- `CFST_UID=951`：默认 UID 950 被占用时指定其他值
+- 测速用户 `cfst-ddns` 的 UID：首次安装时询问（直接回车 = 950），写进 `/etc/cfst-ddns.env` 的 `CFST_UID`。之后 `install.sh` / `update.sh` 每次都按它检查：用户的 UID 不一样就停掉服务、`usermod` 改过来并修正状态目录的属主（目标 UID 被别的用户占用时只警告、保持原样）。要换就改 env 里这一行再运行 `update.sh`
+- 安装 / 更新时读取 sing-box 的配置（`systemctl show sing-box` 里的 `-c` / `-C`，默认 `/etc/sing-box/config.json`），tun inbound 的 `exclude_uid` / `exclude_uid_range` 没包含这个 UID 就警告。不会改 sing-box 配置
 
 升级时 `git pull` 后重新执行 `./install.sh` 即可，几秒完成：
 - cfst 已经装过就不会重新下载；想顺便升级 cfst 用 `env UPDATE_CFST=1 ./install.sh`
@@ -96,7 +100,7 @@ My Profile → API Tokens → Create Token → 使用 **Edit zone DNS** 模板�
 | `CF_ZONE_ID` | ✓ | | 域名 Overview 页右下角 |
 | `CF_RECORD_NAME` | ✓ | | Cloudflare 优选 IP 写到这条记录，如 `cf.example.com` |
 | `CF_TTL` | | `60` | 秒 |
-| `TARGETS` | | `cloudflare` | 要优选哪些 CDN，空格分隔，如 `"cloudflare cloudfront"`，见「5. CloudFront 和其他 CDN」 |
+| `INSTANCES` | | `TARGETS` | 实例，空格分隔，如 `"cf-up cf-mix cft-down"`，见「5. CloudFront 和其他 CDN」；不写就用旧写法 `TARGETS`（默认 `cloudflare`） |
 
 > ⚠️ `CF_RECORD_NAME` 请用一个**专用子域名**。脚本会反复覆盖它的 IP，并强制设为灰云，不要指向其他服务正在使用的记录。
 
@@ -120,12 +124,15 @@ My Profile → API Tokens → Create Token → 使用 **Edit zone DNS** 模板�
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `RANK_BY` | `download` | `download` 下载速度 / `upload` 上传速度 / `latency` 只看延迟和丢包 |
+| `RANK_BY` | `download` | `download` 下载速度 / `upload` 上传速度 / `latency` 只看延迟和丢包 / `mixed` 上下行都测，按短板 |
+| `MIX_DT` | `CFST_ARGS` 的 `-dt` | `mixed` 时每个 IP 下载测几秒；上传秒数用 `UP_SECONDS` |
+| `PROBE_SECONDS` | `2` | 当前解析 IP 本轮没测的方向补测几秒（下载要有测速地址，上传要有 `UPLOAD_URL`）；0 = 不补测，显示上次测到的值和多久前 |
+| `LAT_SANE` | `2` | ms；能连通的 IP 延迟中位数低于它，判定测速被本机代理接管：本轮失败、不改 DNS、不记历史 |
 | `LATENCY_SPLIT` | `0`（模板里是 `150`） | 分段界限 ms，`0` 为不分段 |
 | `PICK_PER_GROUP` | `5` | 榜单大小：每段取几个（不分段时就是总数） |
 | `MIN_SPEED` | `0`（模板里是 `1`） | 速度底线 MB/s |
 | `SPEED_TOLERANCE` | `0` | 速度容差 % |
-| `LOSS_MARGIN` | `0.05` | `RANK_BY=latency` 时，第一名丢包率比当前低这么多就切换（不再看延迟） |
+| `LOSS_MARGIN` | `0.05` | `RANK_BY=latency` / `mixed` 时，第一名丢包率比当前低这么多就切换（不再看延迟 / 短板） |
 | `RETEST_PINGS` | `0` | 巡检、复测、全量候选每个 IP 测几次延迟（`cfst -t`）；`0` = cfst 默认 4 次。设 30 左右丢包率才分得清 |
 | `TRACK_DAYS` | `7` | 排名用近几天同一时段的测量；`0` = 只看本轮 |
 | `PROVEN_KEEP` | `5` | 晚高峰历史表现最好的几个 IP，每次复测 / 全量都进候选 |
@@ -178,10 +185,12 @@ My Profile → API Tokens → Create Token → 使用 **Edit zone DNS** 模板�
    - 晚高峰历史表现最好的 `PROVEN_KEEP` 个 IP（至少测过 2 次）只要本轮通过了延迟筛选，就一定进候选
    - 设了 `RETEST_PINGS` 时，全量扫描定下候选后再用这么多次握手重测一遍延迟和丢包（扫描阶段每个 IP 只测 4 次，丢包率只有 0、0.25、0.5 几档）
 3. **速度测速**（`RANK_BY=latency` 时跳过，直接按丢包、延迟排序）：`download` 用 cfst 下载测速，每个 `-dt` 秒；`upload` 用 curl 上传测速，每个 `UP_SECONDS` 秒。结果按速度排序
+   - `mixed`：两样都测（下载 `MIX_DT` 秒、上传 `UP_SECONDS` 秒）。**短板分** = min(下载 ÷ 本轮最高下载, 上传 ÷ 本轮最高上传)；丢包比最好的高出 `LOSS_MARGIN` 的排到后面，其余按短板分排。设了 `SPEED_TOLERANCE` 时，短板分在第一名容差以内的选丢包少、延迟低的
 4. **按历史排名**（`TRACK_DAYS > 0`）：测过的每个 IP 都记进 `track.csv`。排名时把本轮结果换成近 `TRACK_DAYS` 天同一时段（晚高峰 / 非高峰）的统计：延迟、速度取中位数，丢包取平均，日志里 `n=` 是样本数。偶然一次测得快的压不过一直稳定的；本轮连不上或测速为 0 的保留本轮的值，历史再好也不选
 5. **选第一名**，也就是排名第一的。没有 5 MB/s 的就用 4.9 的，这本身就是兜底
    - 设了 `SPEED_TOLERANCE`（%）时，在「速度 ≥ 最快 × (1 − 容差)」的 IP 里选延迟最低的
 6. **和当前 IP 比较**：没过切换门槛就留用当前 IP（见上方「调度」）。Telegram 手动指定的 IP 在保留期内只要还能用就留用
+   - `mixed` 依次看：当前 IP 某个方向测速为 0 → 换；丢包比第一名多 `LOSS_MARGIN` 以上 → 换；当前较慢的方向低于 `MIN_SPEED` 而第一名两边都不低于 → 换；第一名短板分高 `SWITCH_MARGIN`% → 换；设了容差、短板相当且延迟低 `SWITCH_MARGIN`% → 换；否则留用。巡检时上下行各自对比自己的基准，任何一边低于 max(基准 × `HEALTH_RATIO`, `MIN_SPEED`) 就复测
 7. **底线**：选中的低于 `MIN_SPEED` 或速度为 0 时，不动现有解析并发送失败简报
 
 **为什么要分段：** 在国内，延迟最低的 CF IP 往往走香港等近距离线路，晚高峰拥堵严重，经常握手很快、下载却几乎为 0；延迟较高的（比如 170ms 左右走美国的）反而带宽充裕。不分段时只会测到延迟最低的那一批，全部落在拥堵线路上。分段后两条线路都有候选，谁快选谁。界限请按你实测的两条线路延迟来定，日志和简报里会标出每个 IP 属于哪一段。
@@ -189,12 +198,22 @@ My Profile → API Tokens → Create Token → 使用 **Edit zone DNS** 模板�
 **上下行分离的代理**（Cloudflare 走上行、CloudFront 走下行）：上行要的是不丢包，不是绝对速度；下行要速度。
 
 ```bash
-RANK_BY=latency              # Cloudflare（上行）：先比丢包，再比延迟
-RETEST_PINGS=30              # 每个候选测 30 次握手，丢包率才分得清
-HEALTH_LOSS=0.1              # 巡检时丢包超过 10% 就复测
-POOL_AT="20:00 22:00"        # 高峰中段定时复测
-CLOUDFRONT_RANK_BY=download  # CloudFront（下行）：按下载速度
+INSTANCES="cf-up cf-mix cft-down"
+# Cloudflare 上行：先比丢包，再比延迟
+CF_UP_RANK_BY=latency
+# Cloudflare 双向：按短板
+CF_MIX_RANK_BY=mixed
+# CloudFront 下行：按下载速度
+CFT_DOWN_RANK_BY=download
+# 每个候选测 30 次握手，丢包率才分得清
+RETEST_PINGS=30
+# 巡检时丢包超过 10% 就复测
+HEALTH_LOSS=0.1
+# 高峰中段定时复测
+POOL_AT="20:00 22:00"
 ```
+
+（每个实例还要写 `<前缀>_CDN`、`<前缀>_RECORD_NAME`，CloudFront 的还要 `CFT_DOWN_CFST_ARGS` 里的 `-url`，见「5. CloudFront 和其他 CDN」。）
 
 **更在乎上传速度时**，例如往 CF 节点推流、上传文件：
 
@@ -202,9 +221,11 @@ CLOUDFRONT_RANK_BY=download  # CloudFront（下行）：按下载速度
 RANK_BY=upload
 LATENCY_SPLIT=150
 PICK_PER_GROUP=5
-SPEED_TOLERANCE=15          # 上传速度差不多时选延迟低的
+# 上传速度差不多时选延迟低的
+SPEED_TOLERANCE=15
 MIN_SPEED=1
-CFST_ARGS="-tl 250 -tlr 0"  # 有丢包的直接淘汰
+# 有丢包的直接淘汰
+CFST_ARGS="-tl 250 -tlr 0"
 ```
 
 只在乎延迟、不在乎带宽（例如游戏、SSH）：`RANK_BY=latency`，配合 `-tlr 0`。
@@ -282,7 +303,7 @@ runuser -u cfst-ddns -- bash -c 'truncate -s 64M /tmp/up.bin; curl -sS --noproxy
 
 ### 3. 配合 sing-box TUN
 
-测速（包括上传测速）必须直连，否则测出来的是代理线路的速度。服务以专用用户 `cfst-ddns`（默认 UID 950）运行，在 sing-box 的 tun inbound 中排除它：
+测速（包括上传测速）必须直连，否则测出来的是代理线路的速度。服务以专用用户 `cfst-ddns`（UID 记在 env 的 `CFST_UID`，默认 950）运行，在 sing-box 的 tun inbound 中排除它：
 
 ```json
 {
@@ -291,6 +312,8 @@ runuser -u cfst-ddns -- bash -c 'truncate -s 64M /tmp/up.bin; curl -sS --noproxy
   "exclude_uid": [950]
 }
 ```
+
+没排除时，cfst 的 TCP 握手由 TUN 在本机完成，所有 IP 都「可连通」、延迟 1ms 左右，测速其实走的是代理出口。脚本见到延迟中位数低于 `LAT_SANE` 就报「测速流量被本机代理接管了」，本轮不改 DNS、不记历史。改完 sing-box 配置要 `systemctl restart sing-box`（经它代理的连接会断一下）。
 
 排除是按用户生效的，所以这个用户发出的 Cloudflare API 和 Telegram 请求也会绕过 TUN。这会带来两个问题：
 
@@ -318,7 +341,7 @@ API_PROXY=socks5h://127.0.0.1:2080
 
 两项都填才会发送。拿到 chat id 的方法：先给 bot 发一条消息，然后打开 `https://api.telegram.org/bot<TOKEN>/getUpdates`，找到其中的 `chat.id`。
 
-简报使用 Telegram HTML 格式，内容包括结果（已更新 / 无变化 / 巡检正常 / 失败及原因）、流程（如「巡检 → 复测榜单」）、新旧节点的机房代码（如 `LAX ➜ HKG`）、延迟 / 丢包 / 速度、为什么换或不换、官方最佳 vs 种子最佳、前 5 名（排名 + 机房）、可展开的延迟筛选和参数、主机名和用时。
+简报使用 Telegram HTML 格式，内容包括结果（已更新 / 无变化 / 巡检正常 / 失败及原因）、流程（如「巡检 → 复测榜单」）、新旧节点的机房代码（如 `LAX ➜ HKG`）、当前解析 IP 的一行「🕒 延迟 · 丢包 · ⬇ 下载 · ⬆ 上传」（每次都有，失败保留现有解析时也有；本轮没测的方向先补测 `PROBE_SECONDS` 秒，测不了的显示这个 IP 上次测到的值并标「3 小时前」之类，从没测过的是 —）、为什么换或不换、官方最佳 vs 种子最佳、前 5 名（排名 + 机房）、可展开的延迟筛选和参数、主机名和用时。
 
 简报**不含 IP、域名和网址**：IP 用机房代码代替，种子来源只写「种子」，发送前还会再过一遍脱敏，把漏网的 IP、网址、域名替换成 `***`。完整的 IP 和来源在 journal 里。
 
@@ -332,10 +355,10 @@ API_PROXY=socks5h://127.0.0.1:2080
 
 | 命令 | 作用 |
 |---|---|
-| `/pool` | 每个目标一条消息：排名、机房、延迟、丢包、速度、样本数，◀ 是当前解析；每个排名一个按钮，点了就切过去 |
-| `/pool cloudfront` | 只看一个目标 |
-| `/use cloudfront 2` | 切到 CloudFront 榜单第 2 名（只有一个目标时 `/use 2`） |
-| `/auto` / `/auto cloudfront` | 取消手动指定，恢复自动 |
+| `/pool` | 每个实例一条消息：排名、机房、延迟、丢包、速度（mixed 是下载、上传两列）、样本数，◀ 是当前解析；每个排名一个按钮，点了就切过去 |
+| `/pool cft-down` | 只看一个实例 |
+| `/use cft-down 2` | 切到这个实例榜单第 2 名（只有一个实例时 `/use 2`） |
+| `/auto` / `/auto cft-down` | 取消手动指定，恢复自动 |
 
 - 手动切换后保留 `MANUAL_HOLD` 分钟（默认 240）：期间巡检、复测、全量都不会把它换走，除非它连不上、全丢包或测速为 0
 - 按钮带着榜单时间，榜单更新后旧按钮会提示失效，重新 `/pool` 即可；正在测速时会提示「稍后再试」
@@ -344,19 +367,29 @@ API_PROXY=socks5h://127.0.0.1:2080
 
 ### 5. CloudFront 和其他 CDN
 
-在 `TARGETS` 里加上 `cloudfront`，再配两项就能用：
+**实例**：一个实例 = 测哪个 CDN + 按什么选 + 更新哪条记录。实例名自己起，配置前缀是实例名大写、`-` 换成 `_`：
 
 ```bash
-TARGETS="cloudflare cloudfront"
-CLOUDFRONT_RECORD_NAME=cfr.example.com
-CLOUDFRONT_CFST_ARGS="-tl 300 -dt 5 -url https://xxxx.cloudfront.net/cfst/50mb.bin"
+INSTANCES="cf-up cf-mix cft-down"
+CF_UP_CDN=cloudflare
+CF_UP_RANK_BY=latency
+CF_UP_RECORD_NAME=up.example.com
+CF_MIX_CDN=cloudflare
+CF_MIX_RANK_BY=mixed
+CF_MIX_RECORD_NAME=mix.example.com
+CFT_DOWN_CDN=cloudfront
+CFT_DOWN_RANK_BY=download
+CFT_DOWN_RECORD_NAME=cfr.example.com
+CFT_DOWN_CFST_ARGS="-tl 300 -dt 5 -url https://xxxx.cloudfront.net/cfst/50mb.bin"
 ```
 
-每个目标走的流程和 Cloudflare 完全一样（三级调度、分段、底线、切换门槛、简报），状态、榜单各自独立，简报标题会写明是哪个 CDN。
+每个实例走的流程完全一样（三级调度、分段、底线、切换门槛、简报），状态、榜单、Sonde 卡片（`cfst-ddns:<实例>`）各自独立，简报标题默认是实例名（`<前缀>_LABEL` 可改）。实例按顺序依次跑，同一时间只有一个在测。
 
-**配置规则：** `<前缀>_XXX` 覆盖全局的 `XXX`，例如 `CLOUDFRONT_PICK_PER_GROUP=3`、`CLOUDFRONT_OFFPEAK_EVERY=240`、`CLOUDFRONT_RANK_BY=latency`；没写的项沿用全局配置。下面这几项和具体 CDN 绑定，**不继承**全局，要单独写（或用内置预设）：`RECORD_NAME`、`CFST_ARGS`、`UPLOAD_URL`、`IPFILE`、`IPLIST_URL`、`IPLIST_JQ`、`IP_EXCLUDE`、`IP_SAMPLE`、`SEEDS_DNS`、`SEEDS_URL`、`RANK_BY`（不写默认 `download`）。
+**同一个 CDN 的实例共用：** 测量历史（cf-up 只测延迟，cf-mix 测过的下载、上传也会显示在 cf-up 的「当前 IP」里）；全量扫描时官方网段那一批的延迟结果 30 分钟内给另一个实例沿用（扫描列表和延迟相关的 cfst 参数一样时），沿用的实例只重测自己的当前 IP、榜单、历史好的和种子。同一个实例自己再跑全量（比如手动）不沿用。
 
-例如上下行分离：Cloudflare 走上行、CloudFront 走下行，就是全局 `RANK_BY=upload`、`CLOUDFRONT_RANK_BY=download`（后者不写也是 download），两边各测各的方向。DNS 记录默认写在同一个 `CF_ZONE_ID`，不同域名可以用 `CLOUDFRONT_ZONE_ID` 单独指定。
+**配置规则：** `<前缀>_XXX` 覆盖全局的 `XXX`，例如 `CFT_DOWN_PICK_PER_GROUP=3`、`CFT_DOWN_OFFPEAK_EVERY=240`；没写的项沿用全局配置。`RECORD_NAME` 永远不继承（免得两个实例改同一条记录），新起名字的实例必须写 `<前缀>_CDN`。CDN 不是 cloudflare 的实例，下面这几项也**不继承**全局，要单独写（或用内置预设）：`CFST_ARGS`、`UPLOAD_URL`、`IPFILE`、`IPLIST_URL`、`IPLIST_JQ`、`IP_EXCLUDE`、`IP_SAMPLE`、`SEEDS_DNS`、`SEEDS_URL`、`RANK_BY`（不写默认 `download`）。DNS 记录默认写在同一个 `CF_ZONE_ID`，不同域名可以用 `<前缀>_ZONE_ID` 单独指定。
+
+**旧写法**：没写 `INSTANCES` 时用 `TARGETS="cloudflare cloudfront"`，CDN 名就是实例名，cloudflare 用不带前缀的全局配置、cloudfront 用 `CLOUDFRONT_` 前缀。改成新写法后旧的 Sonde 卡片 `cfst-ddns:cloudflare` / `cfst-ddns:cloudfront` 不再更新，新实例第一次运行会做一次全量扫描。
 
 **CloudFront 内置了什么：**
 
@@ -372,18 +405,19 @@ CLOUDFRONT_CFST_ARGS="-tl 300 -dt 5 -url https://xxxx.cloudfront.net/cfst/50mb.b
 - 在 CloudFront 分发里给 `/cfst/*` 单独加一个行为，缓存策略用 `CachingOptimized`。这样每个节点只回源一次，之后测的都是「家 → CloudFront 节点」这一段，和 Cloudflare 的测法一致
 - 文件大小就是单个 IP 每次测速流量的上限，建议 50 MB 左右
 
-> ⚠️ **测速流量会计入你 AWS 账号的 CloudFront 用量。** 按默认时间表粗算：巡检每次 1 个文件（50 MB），复测榜单每次 `榜单大小 × 50 MB`，全量一轮测速同理，一天大约几 GB、一个月一两百 GB 量级，主要看晚高峰复测了几次。CloudFront 免费额度够用，但如果你有别的服务也在用这个账号的 CloudFront 流量，或者在监控它的用量，会看到这部分增长。不想耗流量可以用 `CLOUDFRONT_RANK_BY=latency` 只按延迟选（不需要 `-url`，也不产生下载流量）。
+> ⚠️ **测速流量会计入你 AWS 账号的 CloudFront 用量。** 按默认时间表粗算：巡检每次 1 个文件（50 MB），复测榜单每次 `榜单大小 × 50 MB`，全量一轮测速同理，一天大约几 GB、一个月一两百 GB 量级，主要看晚高峰复测了几次。CloudFront 免费额度够用，但如果你有别的服务也在用这个账号的 CloudFront 流量，或者在监控它的用量，会看到这部分增长。不想耗流量可以把这个实例设成 `RANK_BY=latency` 只按延迟选（不需要 `-url`，也不产生下载流量）。
 
 **IP 列表从哪来：** CloudFront 内置的列表来自 [XIU2/CloudflareSpeedTest#180](https://github.com/XIU2/CloudflareSpeedTest/issues/180) 里提到的 AWS 官方地址；那条讨论是几年前的，网段已经变了很多（现在是 118 段，其中 27 段在国内），所以脚本每天直接从官方地址拉最新的，不内置固定网段。
 
-**其他 CDN：** Fastly 也内置了官方列表（`https://api.fastly.com/public-ip-list` 的 `addresses`），配法同上，前缀是 `FASTLY_`。没有内置的 CDN，起个名字加进 `TARGETS`，再给出 IP 来源即可：
+**其他 CDN：** Fastly 也内置了官方列表（`https://api.fastly.com/public-ip-list` 的 `addresses`），`<前缀>_CDN=fastly` 即可。没有内置的 CDN，CDN 名起一个（实例名就用它最省事），再给出 IP 来源：
 
 ```bash
-TARGETS="cloudflare cloudfront gcore"
+INSTANCES="cf-up gcore"
 GCORE_LABEL=Gcore
 GCORE_RECORD_NAME=gc.example.com
 GCORE_IPLIST_URL=https://该CDN官方发布的IP列表地址
-GCORE_IPLIST_JQ='.addresses[]'        # 列表是 JSON 时，用 jq 取出网段；是纯文本（一行一个网段）时留空
+# 列表是 JSON 时，用 jq 取出网段；是纯文本（一行一个网段）时留空
+GCORE_IPLIST_JQ='.addresses[]'
 GCORE_CFST_ARGS="-tl 300 -dt 5 -url https://你在该CDN上的测速文件"
 # 或者不下载，直接用本地文件：GCORE_IPFILE=/etc/cfst-ddns/gcore.txt（要放在服务能读的位置）
 ```
@@ -452,11 +486,11 @@ SONDE_URL=https://sonde-api.example.com
 SONDE_TOKEN=<Sonde 的 .sonde.env 里的 INGEST_TOKEN>
 ```
 
-上报内容和 Telegram 消息一样脱敏（不含 IP、域名、网址、实例 ID）；不填就不上报，上报失败只记一行日志，不影响本来的工作。
+上报内容和 Telegram 消息一样脱敏（不含 IP、域名、网址、实例 ID）；不填就不上报，上报失败只记一行日志，不影响本来的工作。每次上报都带 `data.current`：当前解析 IP 的机房、延迟、丢包、下载、上传，以及每项是多久前测的（`*_age` 秒，`null` = 本轮）；曲线里有 `lat`、`loss`、`dl`、`ul`（只画本轮测到的）和排名用的 `speed`。
 
 ## 日常运维
 
-模式后面加 `:目标` 只跑这一个目标，例如 `systemctl start cfst-ddns@full:cloudfront`；不加就按 `TARGETS` 依次跑所有目标。
+模式后面加 `:实例` 只跑这一个实例，例如 `systemctl start cfst-ddns@full:cft-down`；不加就按 `INSTANCES`（或 `TARGETS`）依次跑所有实例。
 
 ```bash
 systemctl list-timers cfst-ddns.timer       # timer 是否在跑（每 5 分钟）
@@ -465,7 +499,7 @@ systemctl start cfst-ddns@check             # 立即巡检一次
 systemctl start cfst-ddns@pool              # 立即复测榜单
 systemctl start cfst-ddns@full              # 立即全量扫描
 journalctl -ft cfst-ddns-bot --output cat   # Telegram 命令的日志
-cat /var/lib/cfst-ddns/cloudflare/state     # 上次全量/巡检时间（Unix 时间戳）、当前 IP 的基准
+cat /var/lib/cfst-ddns/cf-up/state          # 上次全量/巡检时间（Unix 时间戳）、当前 IP 的基准
 ```
 
 改时间表：只改 `/etc/cfst-ddns.env` 里的 `FULL_AT` / `PEAK_HOURS` / `PEAK_EVERY` / `OFFPEAK_EVERY`，下一次触发就生效，不用重启任何东西。
@@ -479,6 +513,8 @@ timer 每 5 分钟会启动一次 `cfst-ddns@auto`，没到时间时几毫秒就
 | `curl: (28) Connection timed out` | API 请求被排除在 TUN 外但连不上，见上文配置 `API_PROXY` |
 | `curl: (6) Could not resolve host` | 排除后的 DNS 不可用，检查 `/etc/resolv.conf`，或配置 `API_PROXY` 使用 `socks5h://` |
 | 测速很慢、日志里「可连通」一直接近 0 | 测速流量仍然经过了代理，检查 `exclude_uid` 和 UID 是否一致，并确认已重启 sing-box |
+| `测速流量被本机代理接管了（延迟中位数 1ms…）` | sing-box TUN 的 `exclude_uid` 没包含 `CFST_UID`（`id -u cfst-ddns` 看实际值），加上后重启 sing-box |
+| `不认识的 CDN「cf-up」` | 新起名字的实例要写 `<前缀>_CDN`，如 `CF_UP_CDN=cloudflare` |
 | 下载速度全部为 0 | 默认测速地址不可用，用 `-url` 换成自己挂在 CF 后面的文件 |
 | 上传测速大面积 `HTTP 4xx` / `服务器中途断开` | 默认上传地址不可用，换成自建 Worker，见「上传测速」 |
 | 上传测速 `连接失败（curl 退出码 7）` | 连不上这些 IP，多半是上传流量没被 `exclude_uid` 放行 |
@@ -494,7 +530,8 @@ timer 每 5 分钟会启动一次 `cfst-ddns@auto`，没到时间时几毫秒就
 | 时间表和预期差几个小时 | 检查 `TIMEZONE` |
 | `种子 xxx：0 个` | 域名解析不到（DoH 连不上或域名已失效），或网页里没有 IP（比如页面是 JS 渲染的） |
 | `… 个不在官方网段，已丢弃` | 种子源返回了不属于该 CDN 的 IP，正常的保护行为；如果某个来源长期大量被丢弃，换掉它 |
-| `[CloudFront] 下载测速需要 … -url` | 非 Cloudflare 目标必须在 `<前缀>_CFST_ARGS` 里指定自己分发上的测速文件 |
+| `[CloudFront] 下载测速需要 … -url` | 非 Cloudflare 实例（download / mixed）必须在 `<前缀>_CFST_ARGS` 里指定自己分发上的测速文件 |
+| 简报里 `⬆ —` | 这个实例没有上传测速地址（非 Cloudflare 的 `UPLOAD_URL` 不继承全局），也没有别的实例测过这个 IP 的上传 |
 | CloudFront 下载速度全部为 0 | `-url` 的文件访问不到（403/404），先在浏览器里确认能下载；或者分发的价格等级限制了部分地区节点 |
 | 新增 CloudFront 记录时 API 报冲突 | 同名记录已经是 CNAME，换一个新的子域名 |
 

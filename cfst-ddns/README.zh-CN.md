@@ -44,9 +44,10 @@
 - **三级流程**：平时只巡检当前 IP；变差了才复测榜单；每天晚高峰前做一次全量扫描。
 - **按时段调度**：晚高峰每 30 分钟巡检一次，其余时间每 2 小时；还可以在高峰中段定时复测（`POOL_AT`）。
 - **跨天积累**：排名用近几天同一时段的中位数，晚高峰表现最好的几个 IP 每次复测都在。
-- **按下载、上传或延迟选**：由 `RANK_BY` 决定（只看延迟时先比丢包）；新 IP 要比当前的好 `SWITCH_MARGIN` 才替换，没有结果或 API 报错时一律不动解析。
+- **按下载、上传、延迟或双向选**：由 `RANK_BY` 决定（只看延迟时先比丢包，mixed 比短板）；新 IP 要比当前的好 `SWITCH_MARGIN` 才替换，没有结果或 API 报错时一律不动解析。
 - **种子**：公共优选域名和网页里的 IP 会在你的线路上重测，并和官方扫描对比（`stats`）。
-- **多个 CDN**：`TARGETS` 里的每个目标各有自己的记录、榜单和时间表；内置 CloudFront、Fastly 的官方 IP 列表。
+- **实例**：`INSTANCES` 里每个实例自己定测哪个 CDN、按什么选、改哪条记录，各有榜单和时间表；同一个 CDN 的实例共用历史和全量扫描。内置 CloudFront、Fastly 的官方 IP 列表。
+- **当前 IP 每次都报**：简报和 Sonde 每次都带当前解析 IP 的延迟、丢包、下载、上传，本轮没测的项标出是多久前测的。
 - **Telegram 切换**：`/pool` 列出各目标的榜单和按钮，点一下就切过去，并保留 `MANUAL_HOLD` 分钟。
 
 ## 🚀 快速开始
@@ -76,7 +77,8 @@ systemctl start cfst-ddns@full
 
 ### `install.sh` 会改动什么
 
-- 创建用户 `cfst-ddns`，固定 UID 950（另选：`CFST_UID=951 ./install.sh`）。
+- 创建用户 `cfst-ddns`，UID 固定：首次安装时询问（默认 950），记进 env 的 `CFST_UID`；之后每次运行都按它修正用户。
+- sing-box TUN 的 `exclude_uid` 没包含这个 UID 时给出警告（不改 sing-box 配置）。
 - 把 `cfst` 和脚本装到 `/opt/cfst-ddns/`，单元文件装到 `/etc/systemd/system/`。
 - 只在首次安装时把 `cfst-ddns.env.example` 复制成 `/etc/cfst-ddns.env`。
 - GitHub 下载慢时设 `GH_PROXY=https://<你的镜像>/`；`UPDATE_CFST=1` 会重新下载 cfst。
@@ -139,18 +141,21 @@ systemctl enable --now cfst-ddns-bot
 | `CF_API_TOKEN` | ✅ | — | 有这个域名 DNS 编辑权限的 Token |
 | `CF_ZONE_ID` | ✅ | — | Zone ID |
 | `CF_RECORD_NAME` | ✅ | — | 专用的、会被反复覆盖的记录，如 `cf.example.com` |
-| `TARGETS` | ❌ | `cloudflare` | 空格分隔的 CDN，如 `"cloudflare cloudfront"` |
+| `INSTANCES` | ❌ | `TARGETS` | 空格分隔的实例名，如 `"cf-up cf-mix cft-down"`；不写 = 旧写法 `TARGETS`（默认 `cloudflare`） |
 | `TIMEZONE` | ❌ | `Asia/Taipei` | 时间表和消息用的时区 |
 | `FULL_AT` | ❌ | `18:30` | 每天全量扫描的时间 |
 | `PEAK_HOURS` / `PEAK_EVERY` / `OFFPEAK_EVERY` | ❌ | `19-24` / `30` / `120` | 晚高峰时段和巡检间隔（分钟） |
-| `RANK_BY` | ❌ | `download` | `download`、`upload` 或 `latency` |
+| `RANK_BY` | ❌ | `download` | `download`、`upload`、`latency` 或 `mixed`（上下行都测，按短板选） |
+| `MIX_DT` | ❌ | `CFST_ARGS` 里的 `-dt` | `mixed` 时每个 IP 下载测几秒 |
+| `PROBE_SECONDS` | ❌ | `2` | 当前 IP 本轮没测的方向补测几秒；0 = 显示上次的值 |
+| `LAT_SANE` | ❌ | `2` | 延迟中位数（ms）低于它就判定测速被本机代理接管 |
 | `LATENCY_SPLIT` / `PICK_PER_GROUP` | ❌ | `0` / `5` | 延迟分段界限（ms）和每段榜单大小 |
 | `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | 速度底线（MB/s）、切换门槛（%）、健康比例（%） |
 | `SPEED_TOLERANCE` | ❌ | `0` | 速度在最快的这个百分比以内时，先比丢包、再比延迟 |
 | `FULL_MIN_GAP` | ❌ | `120` | 全量扫描失败、榜单全不达标后，至少隔这么多分钟才再全量扫描 |
 | `POOL_AT` | ❌ | — | 每天几点不管健不健康都复测一次榜单，如 `"20:00 22:00"` |
 | `RETEST_PINGS` | ❌ | `0` | 巡检、复测、全量候选每个 IP 测几次延迟（`cfst -t`）；0 = cfst 默认 4 次 |
-| `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | 巡检时丢包率超过多少算变差；只看延迟时丢包率低多少就切换 |
+| `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | 巡检时丢包率超过多少算变差；`latency` / `mixed` 时丢包率低多少就切换 |
 | `TRACK_DAYS` / `PROVEN_KEEP` | ❌ | `7` / `5` | 排名用近几天同一时段的结果；晚高峰最好的几个 IP 每次都复测 |
 | `MANUAL_HOLD` | ❌ | `240` | Telegram 手动切换后保留多少分钟 |
 | `CFST_ARGS` | ❌ | `-tl 250` | 额外的 cfst 参数；不要写 `-f -o -p -dn -dd` |
@@ -160,7 +165,8 @@ systemctl enable --now cfst-ddns-bot
 | `TG_NOTIFY_CHECK` | ❌ | `off` | 巡检发现当前 IP 健康时也发一条 |
 | `TG_CMD_BOT_TOKEN` | ❌ | `TG_BOT_TOKEN` | 命令单独用一个 bot（主 bot 的 token 已被别的程序收消息时） |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | 上报 Sonde 面板 |
-| `<目标>_XXX` | ❌ | — | 按目标覆盖，如 `CLOUDFRONT_RECORD_NAME` |
+| `CFST_UID` | ❌ | `950` | 用户 `cfst-ddns` 的 UID，由 `install.sh` / `update.sh` 读取 |
+| `<前缀>_XXX` | ❌ | — | 按实例覆盖；前缀 = 实例名大写、`-` 换成 `_`。新起的实例名要写 `<前缀>_CDN` 和 `<前缀>_RECORD_NAME`，如 `CF_UP_CDN=cloudflare` |
 
 ## 🔄 更新与维护
 
@@ -173,7 +179,7 @@ cd /opt/scripts-de-moi
 
 ### 数据与备份
 
-配置：`/etc/cfst-ddns.env`（600）。每个目标的状态在 `/var/lib/cfst-ddns/<目标>/`：`pool.csv`（榜单）、`top.csv`（最近一次排名，`/pool` 用）、`track.csv`（每个 IP 近 `TRACK_DAYS` 天的测量）、`state`（上次运行时间、基准、手动保留）、`history.csv`（`stats` 用）、`colo.cache`、`cfst.log`。
+配置：`/etc/cfst-ddns.env`（600）。每个实例的状态在 `/var/lib/cfst-ddns/<实例>/`：`pool.csv`（榜单）、`top.csv`（最近一次排名，`/pool` 用）、`state`（上次运行时间、基准、手动保留）、`history.csv`（`stats` 用）、`colo.cache`、`cfst.log`。同一个 CDN 共用的在 `/var/lib/cfst-ddns/.shared/<cdn>/`：`track.csv`（每个 IP 近 `TRACK_DAYS` 天的测量；旧版每个目标一份的 `track.csv` 会导入一次，改名为 `.imported`）、`scan.csv`（最近一次全量扫描的延迟，30 分钟内共用）。
 
 ### 日志
 
@@ -215,6 +221,9 @@ flowchart LR
 - **复测不会让榜单变少** → 某一轮暂时连不上的 IP 留在榜单里，到下次全量扫描再重建。
 - **一次测量不算数** → 测过的每个 IP 都记进 `track.csv`；排名用近 `TRACK_DAYS` 天同一时段（晚高峰 / 非高峰）的延迟、速度中位数和平均丢包，晚高峰最好的 `PROVEN_KEEP` 个 IP 每次复测都在。现在连不上的 IP，历史再好也不选。
 - **上行看丢包** → `RANK_BY=latency` 时先比丢包（低 `LOSS_MARGIN` 以上就赢），再比延迟；`RETEST_PINGS` 让丢包率细到分得清。
+- **mixed 比短板** → 每个 IP 的下载、上传各除以本轮该方向的最高值，较小的那个比例就是它的分数，下载快、上传慢的赢不了。
+- **多一个实例不多一倍探测** → 同一个 CDN 的实例沿用另一个实例 30 分钟内做的全量扫描，只重测自己的当前 IP、榜单和种子。
+- **测速被接管时不动 DNS** → 延迟中位数低于 `LAT_SANE`（TUN 没放行这个用户时约 1ms）就判定失败，写明要放行的 UID，不记历史。
 - **种子必须落在该 CDN 的官方网段内** → 被劫持的公共域名混不进别的 IP（除非 `SEED_ALLOW_OUTSIDE=1`）。
 - **消息里写机房代码，不写 IP** → Telegram 和 Sonde 里不会出现 IP 和域名。
 

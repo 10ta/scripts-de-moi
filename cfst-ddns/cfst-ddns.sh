@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cfst-ddns —— 定时找出最好的 Cloudflare IP，更新到 Cloudflare 上的一条 DNS 记录
+# cfst-ddns —— 定时找出最好的 CDN（Cloudflare / CloudFront / Fastly…）优选 IP，更新到 Cloudflare 上的 DNS 记录
 # 由 systemd 调度（cfst-ddns.timer 每 5 分钟触发 cfst-ddns@auto.service），配置在 /etc/cfst-ddns.env
 #
 # 用法：cfst-ddns.sh [auto|check|pool|full|use|release|bot|stats]
@@ -7,8 +7,9 @@
 #   check  巡检：只测当前在用的 IP，变差了才升级为 pool
 #   pool   复测榜单：重测上次全量扫描留下的榜单，选最好的；榜单全不达标才升级为 full
 #   full   全量扫描：测约 6000 个 IP 的延迟，重建榜单，再测速选最好的
-#   use:目标      手动切到榜单第 USE_RANK 名（Telegram 按钮调用），保留 MANUAL_HOLD 分钟
-#   release:目标  取消手动指定，恢复自动
+#   模式后面加 :实例 只跑这一个实例（如 full:cft-down）
+#   use:实例      手动切到榜单第 USE_RANK 名（Telegram 按钮调用），保留 MANUAL_HOLD 分钟
+#   release:实例  取消手动指定，恢复自动
 #   bot    常驻：收 Telegram 命令（/pool 看榜单、点按钮切换），由 cfst-ddns-bot.service 运行
 #
 # 联网情况：
@@ -17,27 +18,30 @@
 #   API 请求   api.cloudflare.com、api.telegram.org（需要解析域名）→ 可经 API_PROXY 走代理
 set -euo pipefail
 
-VERSION="2026.11.21"
+VERSION="2026.11.30"
 SELF=$(readlink -f "$0")
-MODE_ARG="${1:-auto}"                    # 模式，可带目标：full / full:cloudfront
+MODE_ARG="${1:-auto}"                    # 模式，可带实例：full / full:cft-down
 MODE=${MODE_ARG%%:*}
 ONLY=""; [[ "$MODE_ARG" == *:* ]] && ONLY=${MODE_ARG#*:}
-case "$MODE" in auto|check|pool|full|stats|use|release|bot) ;; *) echo "失败: 用法 cfst-ddns.sh [auto|check|pool|full|use|release][:目标]、stats[:天数] 或 bot" >&2; exit 1 ;; esac
+case "$MODE" in auto|check|pool|full|stats|use|release|bot) ;; *) echo "失败: 用法 cfst-ddns.sh [auto|check|pool|full|use|release][:实例]、stats[:天数] 或 bot" >&2; exit 1 ;; esac
 
-# ---------- 多目标：TARGETS 里每个目标各自测速、各自更新一条记录 ----------
-# 目标的配置 = <前缀>_XXX（如 CLOUDFRONT_RECORD_NAME）> 内置预设 > 全局的 XXX > 默认值
-# cloudflare 直接用不带前缀的全局配置
-TARGET_KEYS="LABEL RECORD_NAME ZONE_ID TTL IPFILE IPLIST_URL IPLIST_JQ IP_EXCLUDE IP_SAMPLE CFST_ARGS RANK_BY
+# ---------- 实例：INSTANCES 里每个实例各自测速、各自更新一条记录 ----------
+# 实例 = 测哪个 CDN（<前缀>_CDN）+ 按什么选（<前缀>_RANK_BY）+ 更新哪条记录（<前缀>_RECORD_NAME）。
+# 前缀是实例名大写、- 换成 _（cf-up → CF_UP）。实例的配置 = <前缀>_XXX > CDN 内置预设 > 全局的 XXX > 默认值；
+# CDN 不是 cloudflare 的实例，OWN_KEYS 里的项不继承全局。
+# 没写 INSTANCES 时沿用旧的 TARGETS：每个 CDN 名就是一个实例（cloudflare 直接用全局配置，cloudfront 用 CLOUDFRONT_ 前缀）
+KNOWN_CDNS="cloudflare cloudfront fastly"
+TARGET_KEYS="CDN LABEL RECORD_NAME ZONE_ID TTL IPFILE IPLIST_URL IPLIST_JQ IP_EXCLUDE IP_SAMPLE CFST_ARGS RANK_BY
   MIN_SPEED SPEED_TOLERANCE LATENCY_SPLIT PICK_PER_GROUP UPLOAD_URL UP_SECONDS FULL_AT PEAK_HOURS PEAK_EVERY
   OFFPEAK_EVERY HEALTH_RATIO SWITCH_MARGIN FULL_MIN_GAP TG_NOTIFY TG_NOTIFY_CHECK
   SEEDS_DNS SEEDS_URL SEED_PICK_PER_GROUP SEED_DOH SEED_ALLOW_OUTSIDE
-  RETEST_PINGS HEALTH_LOSS LOSS_MARGIN POOL_AT TRACK_DAYS PROVEN_KEEP MANUAL_HOLD"
-OWN_KEYS="LABEL RECORD_NAME IPFILE IPLIST_URL IPLIST_JQ IP_EXCLUDE IP_SAMPLE CFST_ARGS UPLOAD_URL SEEDS_DNS SEEDS_URL RANK_BY"   # 非 cloudflare 目标不继承全局
+  RETEST_PINGS HEALTH_LOSS LOSS_MARGIN POOL_AT TRACK_DAYS PROVEN_KEEP MANUAL_HOLD MIX_DT"
+OWN_KEYS="LABEL RECORD_NAME IPFILE IPLIST_URL IPLIST_JQ IP_EXCLUDE IP_SAMPLE CFST_ARGS UPLOAD_URL SEEDS_DNS SEEDS_URL RANK_BY"   # CDN 不是 cloudflare 的实例不继承全局
 target_prefix() { tr 'a-z-' 'A-Z_' <<<"$1" | tr -cd 'A-Z0-9_'; }
 internal_name() {
   case "$1" in
     RECORD_NAME) echo CF_RECORD_NAME ;; ZONE_ID) echo CF_ZONE_ID ;; TTL) echo CF_TTL ;;
-    IPFILE) echo CFST_IPFILE ;; LABEL) echo TARGET_LABEL ;; *) echo "$1" ;;
+    IPFILE) echo CFST_IPFILE ;; LABEL) echo TARGET_LABEL ;; CDN) echo CFST_CDN ;; *) echo "$1" ;;
   esac
 }
 # 内置预设：IP 列表来源都是各家官方发布的地址
@@ -55,22 +59,31 @@ preset() {
     fastly:IPLIST_JQ)      echo '.addresses[]' ;;
   esac
 }
+# 实例用哪个 CDN：<前缀>_CDN；没写时实例名本身是 CDN 名（旧的 TARGETS 写法）
+cdn_of() {
+  local p v; p=$(target_prefix "$1"); v="${p}_CDN"
+  if [[ -n "${!v:-}" ]]; then echo "${!v}"; elif [[ " $KNOWN_CDNS " == *" $1 "* ]]; then echo "$1"; else echo "$1"; fi
+}
+instances() { echo "${INSTANCES:-${TARGETS:-cloudflare}}"; }
 load_target() {
-  local t=$1 p k var src v
-  p=$(target_prefix "$t")
+  local t=$1 p k var src v cdn
+  p=$(target_prefix "$t"); cdn=$(cdn_of "$t")
   for k in $TARGET_KEYS; do
     var=$(internal_name "$k"); src="${p}_${k}"
     if [[ -n "${!src+x}" ]]; then v=${!src}
-    elif v=$(preset "$t" "$k") && [[ -n "$v" ]]; then :
-    elif [[ "$t" != cloudflare && " $OWN_KEYS " == *" $k "* ]]; then v=""
+    elif v=$(preset "$cdn" "$k") && [[ -n "$v" ]]; then :
+    elif [[ "$cdn" != cloudflare && " $OWN_KEYS " == *" $k "* ]]; then v=""
+    elif [[ "$t" != cloudflare && "$k" == RECORD_NAME ]]; then v=""   # 记录名永远不继承：别让两个实例改同一条
     else continue                                       # 继承全局
     fi
     export "$var=$v"
   done
-  export CFST_TARGET="$t"
+  # 实例名不是 CDN 名时，显示名默认用实例名（两个 Cloudflare 实例要分得清）
+  if [[ "$t" != "$cdn" ]]; then v="${p}_LABEL"; [[ -n "${!v:-}" ]] || export TARGET_LABEL="$t"; fi
+  export CFST_TARGET="$t" CFST_CDN="$cdn"
 }
 
-# stats：汇总各目标的 history.csv，比较「官方扫描」和「种子」谁选出的 IP 更好
+# stats：汇总各实例的 history.csv，比较「官方扫描」和「种子」谁选出的 IP 更好
 show_stats() {
   local days=$1 f since
   since=$(( $(date +%s) - days * 86400 ))
@@ -104,9 +117,9 @@ if [[ "$MODE" == stats ]]; then
 fi
 
 # ---------- Telegram 命令（bot 模式，由 cfst-ddns-bot.service 常驻运行）----------
-#   /pool [目标]   各目标的榜单：排名、机房、延迟、丢包、速度、样本数；每个排名一个按钮，点了就切过去
-#   /use 目标 N    切到这个目标榜单的第 N 名（只有一个目标时可省略目标）
-#   /auto [目标]   取消手动指定，恢复自动
+#   /pool [实例]   各实例的榜单：排名、机房、延迟、丢包、速度、样本数；每个排名一个按钮，点了就切过去
+#   /use 实例 N    切到这个实例榜单的第 N 名（只有一个实例时可省略实例）
+#   /auto [实例]   取消手动指定，恢复自动
 # 只认 TG_CHAT_ID 这个会话发来的命令。用 getUpdates 长轮询收消息：同一个 bot token 不能同时被别的程序收消息
 # （或设了 webhook），否则会 409 冲突——这时给命令单独建一个 bot，填 TG_CMD_BOT_TOKEN
 run_bot() {
@@ -114,11 +127,11 @@ run_bot() {
   export TZ="${TIMEZONE:-Asia/Taipei}"
   BOT_TOKEN="${TG_CMD_BOT_TOKEN:-${TG_BOT_TOKEN:-}}"
   [[ -n "$BOT_TOKEN" && -n "${TG_CHAT_ID:-}" ]] || { echo "失败: bot 需要 TG_BOT_TOKEN（或 TG_CMD_BOT_TOKEN）和 TG_CHAT_ID" >&2; exit 1; }
-  TARGETS="${TARGETS:-cloudflare}"
+  TARGETS=$(instances)
   local off resp code u
   off=$(cat "$STATE_DIRECTORY/bot.offset" 2>/dev/null || echo 0)
-  bot_api setMyCommands 30 --data-urlencode 'commands=[{"command":"pool","description":"查看优选 IP 榜单，点按钮切换"},{"command":"use","description":"切到榜单第 N 名：/use 目标 N"},{"command":"auto","description":"取消手动指定，恢复自动"}]' >/dev/null || true
-  echo "cfst-ddns bot 已启动（v${VERSION}），目标：${TARGETS}；只接受会话 ${TG_CHAT_ID} 的命令"
+  bot_api setMyCommands 30 --data-urlencode 'commands=[{"command":"pool","description":"查看优选 IP 榜单，点按钮切换"},{"command":"use","description":"切到榜单第 N 名：/use 实例 N"},{"command":"auto","description":"取消手动指定，恢复自动"}]' >/dev/null || true
+  echo "cfst-ddns bot 已启动（v${VERSION}），实例：${TARGETS}；只接受会话 ${TG_CHAT_ID} 的命令"
   while :; do
     resp=$(bot_api getUpdates 70 -d timeout=50 -d "offset=$off" --data-urlencode 'allowed_updates=["message","callback_query"]') || resp=""
     if ! jq -e '.ok' >/dev/null 2>&1 <<<"$resp"; then
@@ -163,9 +176,11 @@ bot_list() {   # 一个目标的榜单，一条消息 + 按钮
   hold=$(awk -F= '$1 == "MANUAL_UNTIL" { v = $2 } END { print v + 0 }' "$st" 2>/dev/null) || hold=0
   now=$(date +%s)
   case "$mode" in pool) mn="复测榜单" ;; full) mn="全量扫描" ;; *) mn=$mode ;; esac
-  if [[ "$rk" == latency ]]; then hdr="#  机房   ms  loss   n 来源"; else hdr="#  机房   ms  loss   MB/s   n 来源"; fi
+  case "$rk" in latency) hdr="#  机房   ms  loss   n 来源" ;; mixed) hdr="#  机房   ms  loss    ⬇    ⬆   n 来源" ;;
+    *) hdr="#  机房   ms  loss   MB/s   n 来源" ;; esac
   tbl=$(awk -F, -v cur="$cur" -v rk="$rk" 'NR > 1 { src = ($6 ~ /^种子/) ? "种子" : "官方"; mk = ($1 == cur) ? " ◀" : ""
-      if (rk == "latency") printf "%-2d %-4s %4.0f %5.2f %3s %s%s\n", NR - 1, $2, $3, $4, $7, src, mk
+      if (rk == "mixed") printf "%-2d %-4s %4.0f %5.2f %4.1f %4.1f %3s %s%s\n", NR - 1, $2, $3, $4, $8 + 0, $9 + 0, $7, src, mk
+      else if (rk == "latency") printf "%-2d %-4s %4.0f %5.2f %3s %s%s\n", NR - 1, $2, $3, $4, $7, src, mk
       else printf "%-2d %-4s %4.0f %5.2f %6.2f %3s %s%s\n", NR - 1, $2, $3, $4, $5 + 0, $7, src, mk }' "$f")
   txt="<b>$(bh "$lab") · 榜单</b>  <i>$(date -d "@$stamp" '+%m-%d %H:%M') ${mn}$([[ "$pk" == 1 ]] && echo " · 晚高峰")</i>"
   txt+=$'\n'"<pre>$(bh "$hdr"$'\n'"$tbl")</pre>"
@@ -188,11 +203,11 @@ bot_use_run() {   # bot_use_run 目标 名次 [榜单时间] → 输出「状态
 }
 bot_help() {
   bot_say "<b>cfst-ddns 命令</b>
-/pool — 看各目标的榜单，点按钮切换
-/pool 目标 — 只看一个目标
-/use 目标 N — 切到第 N 名（只有一个目标时可省略目标）
-/auto [目标] — 取消手动指定，恢复自动
-目标：$(bh "$TARGETS")"
+/pool — 看各实例的榜单，点按钮切换
+/pool 实例 — 只看一个实例
+/use 实例 N — 切到第 N 名（只有一个实例时可省略实例）
+/auto [实例] — 取消手动指定，恢复自动
+实例：$(bh "$TARGETS")"
 }
 bot_handle() {
   local u=$1 chat text cb data kind t n st res cmd a1 a2 x
@@ -213,18 +228,18 @@ bot_handle() {
   read -r cmd a1 a2 _ <<<"$text"; cmd=${cmd%%@*}
   case "$cmd" in
     /pool|/list)
-      if [[ -n "$a1" ]]; then valid_target "$a1" && bot_list "$a1" || bot_say "没有这个目标：$(bh "$a1")（可选：$(bh "$TARGETS")）"
+      if [[ -n "$a1" ]]; then valid_target "$a1" && bot_list "$a1" || bot_say "没有这个实例：$(bh "$a1")（可选：$(bh "$TARGETS")）"
       else for t in $TARGETS; do bot_list "$t"; done; fi ;;
     /use)
       if [[ "$a1" =~ ^[0-9]+$ && -n "$a2" ]]; then x=$a1; a1=$a2; a2=$x; fi            # /use 2 cloudfront 也认
       if [[ "$a1" =~ ^[0-9]+$ && -z "$a2" && $(wc -w <<<"$TARGETS") -eq 1 ]]; then a2=$a1; a1=$TARGETS; fi
-      if ! valid_target "$a1" || [[ ! "$a2" =~ ^[1-9][0-9]*$ ]]; then bot_say "用法：/use 目标 N（目标：$(bh "$TARGETS")）"; return 0; fi
+      if ! valid_target "$a1" || [[ ! "$a2" =~ ^[1-9][0-9]*$ ]]; then bot_say "用法：/use 实例 N（实例：$(bh "$TARGETS")）"; return 0; fi
       res=$(bot_use_run "$a1" "$a2")
       # 切换成功时 use 模式自己会发简报；简报关了、或者没切（已经是它 / 正在测速 / 失败）时在这里回一句
       [[ "${res%%|*}" != ok || "$(target_val "$a1" TG_NOTIFY all)" == off ]] && bot_say "$(bh "${res#*|}")" ;;
     /auto)
       for t in ${a1:-$TARGETS}; do
-        valid_target "$t" || { bot_say "没有这个目标：$(bh "$t")"; continue; }
+        valid_target "$t" || { bot_say "没有这个实例：$(bh "$t")"; continue; }
         if bash "$SELF" "release:$t" </dev/null >/dev/null 2>&1; then bot_say "✅ $(bh "$(target_val "$t" LABEL "$t")") 已恢复自动"
         else bot_say "⏳ $(bh "$(target_val "$t" LABEL "$t")") 正在测速，稍后再试"; fi
       done ;;
@@ -236,7 +251,7 @@ bot_handle() {
 if [[ "$MODE" == bot ]]; then run_bot; exit 0; fi
 
 if [[ -z "${CFST_TARGET:-}" ]]; then
-  TARGETS="${TARGETS:-cloudflare}"; [[ -n "$ONLY" ]] && TARGETS="$ONLY"
+  TARGETS=$(instances); [[ -n "$ONLY" ]] && TARGETS="$ONLY"
   export STATE_DIRECTORY="${STATE_DIRECTORY:-$(mktemp -d)}"
   mkdir -p "$STATE_DIRECTORY"; cd "$STATE_DIRECTORY"
   exec 9>.lock
@@ -252,19 +267,24 @@ if [[ -z "${CFST_TARGET:-}" ]]; then
   exit $rc
 fi
 
-# ---------- 以下是单个目标的流程 ----------
+# ---------- 以下是单个实例的流程 ----------
 TARGET_LABEL="${TARGET_LABEL:-$CFST_TARGET}"
 need() { [[ -n "${!1:-}" ]] || { echo "失败: [$TARGET_LABEL] 缺少配置 $2" >&2; exit 1; }; }
 need CF_API_TOKEN CF_API_TOKEN
 need CF_ZONE_ID CF_ZONE_ID
+CFST_CDN="${CFST_CDN:-$CFST_TARGET}"
 if [[ "$CFST_TARGET" == cloudflare ]]; then need CF_RECORD_NAME CF_RECORD_NAME
-else need CF_RECORD_NAME "$(target_prefix "$CFST_TARGET")_RECORD_NAME（这个目标要更新的记录）"; fi
+else need CF_RECORD_NAME "$(target_prefix "$CFST_TARGET")_RECORD_NAME（这个实例要更新的记录）"; fi
+[[ " $KNOWN_CDNS " == *" $CFST_CDN "* || -n "${IPLIST_URL:-}${CFST_IPFILE:-}" ]] \
+  || { echo "失败: [$TARGET_LABEL] 不认识的 CDN「$CFST_CDN」：用 $(target_prefix "$CFST_TARGET")_CDN 指定（$KNOWN_CDNS），或配上 IPLIST_URL" >&2; exit 1; }
 CFST_DIR="${CFST_DIR:-/opt/cfst-ddns}"
 CFST_IPFILE="${CFST_IPFILE-$CFST_DIR/ip.txt}"
 CFST_ARGS="${CFST_ARGS--tl 250}"
 IPLIST_URL="${IPLIST_URL:-}"; IPLIST_JQ="${IPLIST_JQ:-}"; IP_EXCLUDE="${IP_EXCLUDE:-}"; IP_SAMPLE="${IP_SAMPLE:-0}"
 CF_TTL="${CF_TTL:-60}"
-RANK_BY="${RANK_BY:-download}"           # download=按下载速度  upload=按上传速度  latency=只看延迟/丢包
+RANK_BY="${RANK_BY:-download}"           # download=按下载速度  upload=按上传速度  latency=只看延迟/丢包  mixed=上下行都测，按短板选
+MIX_DT="${MIX_DT:-}"                     # mixed 时每个 IP 下载测几秒（cfst -dt），空 = 用 CFST_ARGS 里的 -dt
+PROBE_SECONDS="${PROBE_SECONDS:-2}"      # 本轮没测到当前 IP 某个方向的速度时，补测几秒（0 = 不补测，面板显示上次测到的）
 MIN_SPEED="${MIN_SPEED:-0}"              # MB/s；选中的 IP 速度低于此值就不更新
 SPEED_TOLERANCE="${SPEED_TOLERANCE:-0}"  # %；速度在最快的这个比例以内时，选延迟更低的
 LATENCY_SPLIT="${LATENCY_SPLIT:-0}"      # ms；>0 时按这个延迟把候选分成两段
@@ -303,7 +323,10 @@ TG_NOTIFY="${TG_NOTIFY:-all}"            # all=每次都发  change=只在 IP �
 TG_NOTIFY_CHECK="${TG_NOTIFY_CHECK:-off}"  # on=巡检结果正常时也发一条  off=不发
 SONDE_URL="${SONDE_URL:-}"               # Sonde 面板的 Worker 地址，留空不上报（每次真正测速后上报一份，已脱敏）
 SONDE_TOKEN="${SONDE_TOKEN:-}"
-WORK="$STATE_DIRECTORY/$CFST_TARGET"     # systemd 下是 /var/lib/cfst-ddns/<目标>
+WORK="$STATE_DIRECTORY/$CFST_TARGET"     # systemd 下是 /var/lib/cfst-ddns/<实例>
+SHARED="$STATE_DIRECTORY/.shared/$CFST_CDN"   # 同一个 CDN 的实例共用：测量历史 track.csv、全量扫描的延迟结果
+TRACK="$SHARED/track.csv"
+LAT_SANE="${LAT_SANE:-2}"                # ms；能连通的 IP 延迟中位数低于它，判定测速流量被本机代理接管（被接管时约 1ms）
 API="https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records"
 export TZ="$TIMEZONE"
 
@@ -316,14 +339,17 @@ case "$RANK_BY" in
   download) METRIC="下载" ;;
   upload)   METRIC="上传" ;;
   latency)  METRIC="" ;;
-  *) echo "失败: [$TARGET_LABEL] RANK_BY 只能是 download / upload / latency，当前是 \"$RANK_BY\"" >&2; exit 1 ;;
+  mixed)    METRIC="混合" ;;
+  *) echo "失败: [$TARGET_LABEL] RANK_BY 只能是 download / upload / latency / mixed，当前是 \"$RANK_BY\"" >&2; exit 1 ;;
 esac
 
 mode_name() { case "$1" in check) echo 巡检 ;; pool) echo 复测榜单 ;; full) echo 全量扫描 ;; *) echo "$1" ;; esac; }
 
 # 运行状态，结束时用来写日志和 Telegram 简报
-KIND=""; REASON=""; WHY=""; PATH_DESC=""; IP=""; OLD_IP=""; LAT=""; LOSS=""; SPEED=""; GROUP=""; SRC=""; COMPARE=""
+KIND=""; REASON=""; WHY=""; PATH_DESC=""; IP=""; OLD_IP=""; LAT=""; LOSS=""; SPEED=""; GROUP=""; SRC=""; COMPARE=""; DL=""; UL=""; SCORE=""
 PID=""; t=0; ERR_AT=""; QUICK=""; SCAN_NOTE=""; LAT_RELAXED=""; UP_OK=0; UP_ERR=""; NOGOOD=""; NEXT=""; FASTEST=""; PING_T=""; HOLD=""
+RUN_START=$(date +%s); PROBE_DL=""; PROBE_UL=""; PROBE_TS=""
+CUR_IP=""; CUR_COLO=""; CUR_LAT=""; CUR_LOSS=""; CUR_DL=""; CUR_UL=""; CUR_LAT_TS=""; CUR_DL_TS=""; CUR_UL_TS=""
 
 # ---------- 状态文件：上次全量/巡检时间、当前 IP 的基准速度 ----------
 STATE="$WORK/state"
@@ -359,22 +385,108 @@ colo_of() {     # IP → 机房代码（cfst 结果第 7 列「地区码」）
   [[ -n "$cc" && "$cc" != N/A ]] && echo "$cc" || echo "?"
 }
 
-# 当前解析的 IP 本轮测到的情况：「延迟 丢包 速度 有无速度」。测速结果里没有就用延迟测速的，都没有输出空
-cur_measure() {
-  local r has=1
-  [[ -n "$OLD_IP" ]] || return 0
-  r=$(row_of "$OLD_IP" "$WORK/result.csv" 2>/dev/null)
-  [[ -n "$r" ]] || { r=$(row_of "$OLD_IP" "$WORK/latency.all.csv" 2>/dev/null); has=0; }
-  [[ -n "$r" ]] || return 0
-  awk -F, -v has="$has" -v m="$METRIC" '{ sp = $6; sub(/\r$/, "", sp)
-    printf "%s %s %s %s\n", $5 + 0, $4 + 0, (has && m != "" ? sp + 0 : "-"), (has && m != "" ? 1 : 0) }' <<<"$r"
+# ---------- 当前解析的 IP：延迟、丢包、下载、上传，简报和面板每次都要有 ----------
+# 本轮测到的优先（时间 ≥ RUN_START）；本轮没测的方向，先用 PROBE_SECONDS 补测（能测的话），
+# 还没有就用历史里这个 IP 最近一次的值（同一个 CDN 的实例共用历史，另一个实例测过的也算），并标出是多久前测的
+# 补测：cfst 直接跑（不走 run_cfst，它出错会 die，收尾阶段不能 die），结果也记进历史
+probe_current() {
+  local ip=$1 need_dl=$2 need_ul=$3 args=() i r="" lat="" loss="" d="" u="" now pk
+  (( PROBE_SECONDS > 0 )) || return 0
+  echo "$ip" > probe.txt
+  if [[ -n "$need_dl" ]]; then
+    for ((i = 0; i < ${#LAT_ARGS[@]}; i++)); do
+      [[ "${LAT_ARGS[i]}" == -dt ]] && { i=$((i + 1)); continue; }
+      args+=("${LAT_ARGS[i]}")
+    done
+    timeout $((PROBE_SECONDS * 3 + 30)) "$CFST_DIR/cfst" "${args[@]}" -f probe.txt -dn 1 -dt "$PROBE_SECONDS" -o probe.dl.csv -p 0 >probe.log 2>&1 || true
+    r=$(row_of "$ip" probe.dl.csv 2>/dev/null) || r=""
+    [[ -n "$r" ]] && { IFS=, read -r _ _ _ loss lat d _ <<<"$r"; d=${d%$'\r'}; }
+  fi
+  if [[ -n "$need_ul" ]]; then
+    r=$(row_of "$ip" latency.all.csv 2>/dev/null) || r=""
+    [[ -n "$r" ]] || r="$ip,4,4,0,${lat:-0},0,"
+    echo "$r" > probe.c
+    upload_pass probe.ul.csv probe.c "$PROBE_SECONDS" >/dev/null 2>&1 || true
+    u=$(awk -F, 'NR == 2 && $6 + 0 > 0 { print $6 }' probe.ul.csv 2>/dev/null) || u=""
+    [[ -n "$lat" ]] || IFS=, read -r _ _ _ loss lat _ <<<"$r"
+  fi
+  rm -f probe.txt probe.c probe.dl.csv probe.ul.csv probe.log
+  [[ -n "$d$u" ]] || return 0
+  echo "  补测当前 IP（${PROBE_SECONDS}s）：${d:+下载 $d MB/s }${u:+上传 $u MB/s}"
+  now=$(date +%s)
+  [[ -n "$d" ]] && { PROBE_DL=$d; PROBE_TS=$now; }
+  [[ -n "$u" ]] && { PROBE_UL=$u; PROBE_TS=$now; }
+  # 有可信的延迟才记进历史（排名要用延迟）
+  awk -v l="${lat:-0}" -v s="$LAT_SANE" 'BEGIN{exit !(l+0 >= s+0)}' || return 0
+  pk=$(is_peak && echo 1 || echo 0)
+  mkdir -p "$SHARED"; echo "$now,$pk,$ip,$lat,$loss,$d,$u" >> "$TRACK"
+}
+# 收集到全局变量 CUR_*：CUR_IP CUR_COLO CUR_LAT CUR_LOSS CUR_DL CUR_UL，以及每项的测量时间 CUR_*_TS（空 = 没有）
+cur_collect() {
+  local r v ts can_dl="" can_ul="" probe=1 need_dl="" need_ul=""
+  CUR_IP=$OLD_IP; [[ "$KIND" != failed && -n "$IP" ]] && CUR_IP=$IP
+  CUR_COLO=""; CUR_LAT=""; CUR_LOSS=""; CUR_DL=""; CUR_UL=""; CUR_LAT_TS=""; CUR_DL_TS=""; CUR_UL_TS=""
+  [[ -n "$CUR_IP" && -d "$WORK" ]] || return 0
+  cd "$WORK" || return 0
+  CUR_COLO=$(colo_of "$CUR_IP")
+  [[ "$CFST_CDN" == cloudflare || " $CFST_ARGS " == *" -url "* ]] && can_dl=1
+  [[ -n "$UPLOAD_URL" ]] && can_ul=1
+  # 不补测：手动切换（Telegram 等着回复）、被终止、测速被代理接管、当前 IP 本轮连不上
+  [[ "$MODE" == use || -n "$QUICK" || "$REASON" == *接管* ]] && probe=""
+  local fresh_all=""; [[ -f latency.all.csv && $(stat -c %Y latency.all.csv) -ge $RUN_START ]] && fresh_all=1
+  if [[ -n "$fresh_all" && "$CUR_IP" == "$OLD_IP" && -z "$(row_of "$CUR_IP" latency.all.csv)" ]]; then
+    CUR_LOSS=1; CUR_LAT_TS=$(date +%s); probe=""
+  fi
+  if [[ -n "$probe" ]]; then
+    read -r v ts <<<"$(last_known "$CUR_IP" 6)"; [[ -n "$can_dl" && ( -z "$ts" || "$ts" -lt "$RUN_START" ) ]] && need_dl=1
+    read -r v ts <<<"$(last_known "$CUR_IP" 7)"; [[ -n "$can_ul" && ( -z "$ts" || "$ts" -lt "$RUN_START" ) ]] && need_ul=1
+    [[ -n "$need_dl$need_ul" ]] && { probe_current "$CUR_IP" "$need_dl" "$need_ul" || true; }
+  fi
+  if [[ -z "$CUR_LOSS" ]]; then
+    read -r v ts <<<"$(last_known "$CUR_IP" 4)"
+    if [[ -n "$ts" && "$ts" -ge "$RUN_START" ]]; then
+      CUR_LAT=$v; CUR_LAT_TS=$ts; CUR_LOSS=$(last_known "$CUR_IP" 5 | cut -d' ' -f1)
+    elif [[ -n "$fresh_all" ]] && r=$(row_of "$CUR_IP" latency.all.csv) && [[ -n "$r" ]]; then
+      IFS=, read -r _ _ _ CUR_LOSS CUR_LAT _ <<<"$r"; CUR_LAT_TS=$(date +%s)
+    elif [[ -n "$ts" ]]; then
+      CUR_LAT=$v; CUR_LAT_TS=$ts; CUR_LOSS=$(last_known "$CUR_IP" 5 | cut -d' ' -f1)
+    fi
+  fi
+  read -r CUR_DL CUR_DL_TS <<<"$(last_known "$CUR_IP" 6)"
+  read -r CUR_UL CUR_UL_TS <<<"$(last_known "$CUR_IP" 7)"
+  [[ -n "$PROBE_DL" ]] && { CUR_DL=$PROBE_DL; CUR_DL_TS=$PROBE_TS; }
+  [[ -n "$PROBE_UL" ]] && { CUR_UL=$PROBE_UL; CUR_UL_TS=$PROBE_TS; }
+  return 0
+}
+# 测量时间 → 「（3 小时前）」；本轮测的输出空
+age_text() {
+  local ts=$1 d
+  [[ -n "$ts" ]] || return 0
+  (( ts >= RUN_START )) && return 0
+  d=$(( $(date +%s) - ts ))
+  if (( d < 3600 )); then echo "（$(( d / 60 )) 分钟前）"
+  elif (( d < 86400 )); then echo "（$(( d / 3600 )) 小时前）"
+  else echo "（$(( d / 86400 )) 天前）"; fi
+}
+# 当前 IP 一行（HTML）：🕒 延迟 · 丢包 · ⬇ 下载 · ⬆ 上传，排名用的那项加粗
+cur_line() {
+  local lat dl ul b1="" b2="" bd="" bdd="" bu="" buu=""
+  case "$RANK_BY" in latency) b1="<b>"; b2="</b>" ;; download) bd="<b>"; bdd="</b>" ;; upload) bu="<b>"; buu="</b>" ;;
+    mixed) bd="<b>"; bdd="</b>"; bu="<b>"; buu="</b>" ;; esac
+  if [[ "$CUR_LOSS" == 1 && -z "$CUR_LAT" ]]; then lat="🕒 本轮连不上 · 丢包 1"
+  elif [[ -n "$CUR_LAT" ]]; then lat="🕒 ${b1}$(h "$CUR_LAT") ms${b2} · 丢包 $(h "${CUR_LOSS:-?}")$(age_text "$CUR_LAT_TS")"
+  else lat="🕒 —"; fi
+  if [[ -n "$CUR_DL" ]]; then dl="⬇ ${bd}$(h "$CUR_DL")${bdd}$(age_text "$CUR_DL_TS")"; else dl="⬇ —"; fi
+  if [[ -n "$CUR_UL" ]]; then ul="⬆ ${bu}$(h "$CUR_UL")${buu}$(age_text "$CUR_UL_TS")"; else ul="⬆ —"; fi
+  echo "$lat · $dl · $ul MB/s"
 }
 
 top_table() {   # 前 5 名，等宽表格；用排名 + 机房代码代替 IP，标出这次选用的和原来的
-  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" '
+  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v rk="$RANK_BY" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" '
     FILENAME == ARGV[1] { lab[$1] = $2; next }
     FNR == 1 { g = (s + 0 > 0) ? "   段 " : ""
-               if (m != "") printf "%-2s %-2s %5s %5s %6s%s  来源\n", "#", "机房", "ms", "loss", "MB/s", g
+               if (rk == "mixed") printf "%-2s %-2s %5s %5s %5s %5s%s  来源\n", "#", "机房", "ms", "loss", "⬇", "⬆", g
+               else if (m != "") printf "%-2s %-2s %5s %5s %6s%s  来源\n", "#", "机房", "ms", "loss", "MB/s", g
                else         printf "%-2s %-2s %5s %5s%s  来源\n", "#", "机房", "ms", "loss", g
                next }
     FNR <= 6 {
@@ -385,7 +497,8 @@ top_table() {   # 前 5 名，等宽表格；用排名 + 机房代码代替 IP�
       mk = ""
       if (kind != "failed" && $1 == pick) mk = (pick == cur) ? "  ◀ 保持" : "  ◀ 选用"
       else if ($1 == cur) mk = "  ◀ 原"
-      if (m != "") printf "%-2d %-4s %5.0f %5.2f %6.2f%s  %s%s\n", FNR - 1, cc, $5, $4, $6, g, l, mk
+      if (rk == "mixed") printf "%-2d %-4s %5.0f %5.2f %5.1f %5.1f%s  %s%s\n", FNR - 1, cc, $5, $4, $6, $9, g, l, mk
+      else if (m != "") printf "%-2d %-4s %5.0f %5.2f %6.2f%s  %s%s\n", FNR - 1, cc, $5, $4, $6, g, l, mk
       else         printf "%-2d %-4s %5.0f %5s%s  %s%s\n", FNR - 1, cc, $5, $4, g, l, mk }' "$WORK/origin.map" "$WORK/result.csv" 2>/dev/null
 }
 
@@ -435,26 +548,25 @@ notify() {
   [[ -n "$PATH_DESC" ]] && msg+=$'\n'"🧭 <i>$(h "$PATH_DESC")</i>"
 
   # 引用块：这一轮最重要的东西
+  # 当前解析的 IP 一定有一行延迟 / 丢包 / 下载 / 上传（本轮没测的标出是多久前测的）
   if [[ "$KIND" == failed ]]; then
     box="⚠️ <b>$(h "$REASON")</b>"
-    if [[ -n "$OLD_IP" ]]; then
-      box+=$'\n'"当前解析保持不变（机房 <b>$(h "$(colo_of "$OLD_IP")")</b>）"
-      local ml mls mp mv
-      read -r ml mls mp mv <<<"$(cur_measure)"
-      if [[ -z "$ml" ]]; then box+=$'\n'"当前 IP 本轮没测到结果"
-      elif [[ "$mv" == 1 ]]; then box+=$'\n'"⚡ ${METRIC} $(h "$mp") MB/s · 🕒 $(h "$ml") ms · 丢包 $(h "$mls")"
-      else box+=$'\n'"🕒 $(h "$ml") ms · 丢包 $(h "$mls")"; fi
+    if [[ -n "$CUR_IP" ]]; then
+      box+=$'\n'"📍 当前解析保持不变（机房 <b>$(h "$CUR_COLO")</b>）"
+      box+=$'\n'"$(cur_line)"
     fi
   else
     if [[ "$KIND" == updated ]]; then
       if [[ -n "$OLD_IP" ]]; then box="🔀 机房 <b>$(h "$(colo_of "$OLD_IP")")</b>  ➜  <b>$(h "$(colo_of "$IP")")</b>"
       else box="🆕 新建解析 · 机房 <b>$(h "$(colo_of "$IP")")</b>"; fi
     else box="📍 机房 <b>$(h "$(colo_of "$IP")")</b>"; fi
-    if [[ -n "$IP" ]]; then
-      if [[ -n "$METRIC" ]]; then stat="⚡ <b>${METRIC} $(h "$SPEED") MB/s</b> · 🕒 $(h "$LAT") ms"
-      else stat="🕒 <b>$(h "$LAT") ms</b>"; fi
-      stat+="$(h "${GROUP:+（$GROUP）}") · 丢包 $(h "$LOSS")${SRC:+ · $(h "$(src_name "$SRC")")}"
-      box+=$'\n'"$stat"
+    if [[ -n "$CUR_IP" ]]; then
+      box+=$'\n'"$(cur_line)"
+      stat=""
+      [[ -n "$METRIC" && -n "$SPEED" && "$MODE" != check ]] && stat="排名用 $(h "$(sed 's/^ *//' <<<"$(speed_text)")")"
+      [[ -n "$GROUP" ]] && stat+="${stat:+ · }$(h "$GROUP")"
+      [[ -n "$SRC" ]] && stat+="${stat:+ · }$(h "$(src_name "$SRC")")"
+      [[ -n "$stat" ]] && box+=$'\n'"<i>${stat}</i>"
     fi
   fi
   msg+=$'\n'"<blockquote>${box}</blockquote>"
@@ -466,7 +578,8 @@ notify() {
 
   if [[ "$KIND" != healthy && -s "$WORK/result.csv" && $(wc -l < "$WORK/result.csv") -ge 3 ]]; then
     top=$(top_table)
-    [[ -n "$top" ]] && msg+=$'\n\n'"📊 <b>前 5 名</b>${METRIC:+ <i>按${METRIC}</i>}"$'\n'"<pre>$(h "$top")</pre>"
+    local by="${METRIC:+按${METRIC}}"; [[ "$RANK_BY" == mixed ]] && by="按上下行短板 · MB/s"
+    [[ -n "$top" ]] && msg+=$'\n\n'"📊 <b>前 5 名</b>${by:+ <i>${by}</i>}"$'\n'"<pre>$(h "$top")</pre>"
   fi
 
   # 细节默认折叠，点开才看；cfst 参数里的测速地址去掉
@@ -500,15 +613,20 @@ sonde_report() {
   [[ -n "$IP" ]] && cur=$(colo_of "$IP")
   [[ -n "$OLD_IP" ]] && old=$(colo_of "$OLD_IP")
   [[ "$KIND" == failed && -n "$old" ]] && cur=$old        # 失败时解析没动，显示当前解析的机房
-  local current="null" ml mls mp mv
-  if [[ "$KIND" == failed ]]; then
-    read -r ml mls mp mv <<<"$(cur_measure)"
-    [[ -n "$ml" ]] && current=$(jq -nc --arg c "$old" --arg l "$ml" --arg s "$mls" --arg p "$mp" --arg v "$mv" \
-      --arg src "$(src_name "$(label_of "$OLD_IP")")" \
-      '{colo: $c, lat: ($l | tonumber), loss: ($s | tonumber), speed: (if $v == "1" then ($p | tonumber) else null end), src: $src}')
+  # 当前解析的 IP：每次都报（失败、保留现有解析时也有），*_age 是秒数，null = 本轮测的
+  local current="null" now; now=$(date +%s)
+  if [[ -n "$CUR_IP" ]]; then
+    current=$(jq -nc --arg c "$CUR_COLO" --arg l "$CUR_LAT" --arg s "$CUR_LOSS" --arg d "$CUR_DL" --arg u "$CUR_UL" \
+      --arg lt "$CUR_LAT_TS" --arg dt "$CUR_DL_TS" --arg ut "$CUR_UL_TS" --argjson now "$now" --argjson rs "$RUN_START" \
+      --arg src "$(src_name "$(label_of "$CUR_IP")")" '
+      def num: tonumber? // null;
+      def age: if . == "" then null else (tonumber as $t | if $t >= $rs then null else $now - $t end) end;
+      {colo: $c, lat: ($l | num), loss: ($s | num), dl: ($d | num), ul: ($u | num),
+       lat_age: ($lt | age), dl_age: ($dt | age), ul_age: ($ut | age), src: $src,
+       speed: (if $d != "" and $u != "" then ([($d | num), ($u | num)] | min) else (($d | num) // ($u | num)) end)}') || current="null"
   fi
   if [[ "$KIND" != healthy && -s "$WORK/result.csv" ]]; then
-    top=$(awk -F, -v s="$LATENCY_SPLIT" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" '
+    top=$(awk -F, -v s="$LATENCY_SPLIT" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" -v rk="$RANK_BY" '
       FILENAME == ARGV[1] { lab[$1] = $2; next }
       FNR > 1 && FNR <= 6 {
         cc = $7; sub(/\r$/, "", cc); if (cc == "" || cc == "N/A") cc = "?"
@@ -516,12 +634,14 @@ sonde_report() {
         l = ($1 in lab) ? lab[$1] : "官方"
         if (l ~ /^种子/) l = (l ~ /\(段外\)$/) ? "种子（段外）" : "种子"
         mk = ""; if (kind != "failed" && $1 == pick) mk = "pick"; else if ($1 == cur) mk = "old"
-        sp = $6; sub(/\r$/, "", sp)
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", cc, $5 + 0, sp + 0, $4 + 0, g, l, mk }' \
+        sp = $6; sub(/\r$/, "", sp); u = $9; sub(/\r$/, "", u); d = ""; up = ""
+        if (rk == "download") d = sp; else if (rk == "upload") up = sp
+        else if (rk == "mixed") { d = sp; up = u; sp = (d + 0 < u + 0) ? d : u }
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", cc, $5 + 0, sp + 0, $4 + 0, g, l, mk, d, up }' \
       "$WORK/origin.map" "$WORK/result.csv" 2>/dev/null \
       | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t")
           | {colo: .[0], lat: (.[1] | tonumber), speed: (.[2] | tonumber), loss: (.[3] | tonumber),
-             group: .[4], src: .[5], mark: .[6]})') || top="[]"
+             group: .[4], src: .[5], mark: .[6], dl: (.[7] | tonumber? // null), ul: (.[8] | tonumber? // null)})') || top="[]"
   fi
   # 巡检只测当前 IP，没有榜单：沿用上一次复测 / 全量扫描的榜单和延迟筛选，面板上的卡片保持同样的行数
   local scan params last="$WORK/sonde_last.json" top_ts cmp
@@ -542,22 +662,25 @@ sonde_report() {
       '[{colo: $c, lat: ($lat | tonumber? // 0), speed: ($sp | tonumber? // 0), loss: ($loss | tonumber? // 0),
          group: ($g | sub(" ?段$"; "") | sub("ms"; "")), src: $src, mark: "pick"}]')
   fi
-  series="{}"
-  if [[ "$KIND" != failed && -n "$IP" ]]; then
-    series=$(jq -nc --arg l "$LAT" --arg sp "$SPEED" --arg m "$METRIC" \
-      '{lat: ($l | tonumber? // empty)} + (if $m != "" then {speed: ($sp | tonumber? // 0)} else {} end)')
-  fi
+  # 曲线：当前解析的 IP 本轮测到的延迟、丢包、下载、上传（旧数据不画）；speed 是选中 IP 排名用的速度
+  series=$(jq -nc --argjson c "$current" --arg sp "$SPEED" --arg m "$METRIC" --arg ok "$([[ "$KIND" != failed && -n "$IP" ]] && echo 1)" '
+    ($c // {}) as $c
+    | (if $c.lat != null and $c.lat_age == null then {lat: $c.lat} else {} end)
+    + (if $c.loss != null and $c.lat_age == null then {loss: $c.loss} else {} end)
+    + (if $c.dl != null and $c.dl_age == null then {dl: $c.dl} else {} end)
+    + (if $c.ul != null and $c.ul_age == null then {ul: $c.ul} else {} end)
+    + (if $ok == "1" and $m != "" then {speed: ($sp | tonumber? // 0)} else {} end)') || series="{}"
   iv=$(( (PEAK_EVERY > OFFPEAK_EVERY ? PEAK_EVERY : OFFPEAK_EVERY) * 60 ))
   body=$(jq -nc \
     --arg source "cfst-ddns:$CFST_TARGET" --argjson iv "$iv" --argjson series "$series" --argjson top "$top" \
     --arg label "$TARGET_LABEL" --arg kind "$KIND" --arg path "$PATH_DESC" --arg colo "$cur" --arg old "$old" \
-    --arg metric "$METRIC" --arg speed "$SPEED" --arg lat "$LAT" --arg loss "$LOSS" --arg group "$GROUP" \
+    --arg metric "$METRIC" --arg rank "$RANK_BY" --arg speed "$SPEED" --arg lat "$LAT" --arg loss "$LOSS" --arg group "$GROUP" \
     --arg src "$(src_name "$SRC")" --arg why "$(scrub "$WHY")" --arg reason "$(scrub "$REASON")" \
     --arg compare "$cmp" --arg ver "$VERSION" \
     --arg host "$(cat /proc/sys/kernel/hostname)" --argjson t "${t:-0}" --arg peak "$(is_peak && echo 1)" \
     --arg scan "$scan" --arg params "$params" --argjson top_ts "$top_ts" --arg mode "$MODE" --argjson current "$current" \
     '{source: $source, ts: now | floor, interval: $iv, series: $series,
-      data: {label: $label, kind: $kind, path: $path, colo: $colo, old_colo: $old, metric: $metric,
+      data: {label: $label, kind: $kind, path: $path, colo: $colo, old_colo: $old, metric: $metric, rank_by: $rank,
              speed: ($speed | tonumber? // null), lat: ($lat | tonumber? // null), loss: ($loss | tonumber? // null),
              group: $group, src: $src, why: $why, reason: $reason, compare: $compare, top: $top,
              version: $ver, host: $host, elapsed: $t, peak: ($peak == "1"),
@@ -576,11 +699,12 @@ die() { REASON="$*"; echo "失败: $*" >&2; exit 1; }
 finish() {
   local rc=$?
   [[ -n "$PID" ]] && kill "$PID" 2>/dev/null
-  t=$SECONDS
   if [[ $rc -ne 0 ]]; then
     KIND=failed
     [[ -n "$REASON" ]] || REASON="脚本异常退出（退出码 ${rc}${ERR_AT:+，$ERR_AT}），详见 journalctl -t cfst-ddns --since today"
   fi
+  [[ "$KIND" == skip || -z "$KIND" ]] || cur_collect || true
+  t=$SECONDS
   notify || true
   sonde_report || true
 }
@@ -706,10 +830,21 @@ ip_lat_desc() {
 # 再由脚本按限制条件筛到 latency.csv：这样能说清楚每个 IP 是连不上还是超出限制。
 # 带 relax 时（全量扫描），一个都不满足就放宽：用全部能连通的 IP 继续，免得整轮白跑。
 ping_list() {
-  local reach pass min seed
   local extra=(); [[ -n "$PING_T" ]] && extra=(-t "$PING_T")
   run_cfst latency.all.csv "${LAT_ARGS[@]}" "${extra[@]}" -f "$1" -dd
   [[ -s latency.all.csv ]] || : > latency.all.csv            # 一个都连不上时 cfst 不写文件
+  lat_filter "$(awk 'NF' "$1" | wc -l)" "${2:-}"
+}
+# lat_filter 测了几个 [relax] —— 把 latency.all.csv 按限制条件筛到 latency.csv，写日志和 SCAN_NOTE
+lat_filter() {
+  local reach pass min seed med
+  # 测速流量被本机代理（如 sing-box TUN 没排除这个用户）接管时，TCP 握手在本机完成，延迟只有 1ms 左右。
+  # 这时测出来的全是假的：直接失败，不改 DNS，不记历史
+  med=$(awk -F, 'NR > 1 { print $5 + 0 }' latency.all.csv 2>/dev/null | sort -g \
+        | awk '{ v[NR] = $1 } END { if (NR) printf "%.1f", (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2 }') || med=""
+  if [[ -n "$med" ]] && awk -v m="$med" -v s="$LAT_SANE" 'BEGIN{exit !(m+0 < s+0)}'; then
+    die "测速流量被本机代理接管了（延迟中位数 ${med}ms，不可能这么低）：sing-box TUN 的 exclude_uid 要包含这个用户的 UID $(id -u)，保留现有解析"
+  fi
   LAT_RELAXED=""
   if [[ -s latency.all.csv ]]; then
     awk -F, -v tl="$TL" -v tll="$TLL" -v tlr="$TLR" \
@@ -717,7 +852,7 @@ ping_list() {
   else : > latency.csv; fi
   reach=$(rows latency.all.csv); pass=$(rows latency.csv)
   min=$(awk -F, 'NR > 1 && (m == "" || $5 + 0 < m) { m = $5 + 0 } END { if (m != "") printf "%.0f", m }' latency.all.csv)
-  echo "  测了 $(awk 'NF' "$1" | wc -l) 个 IP：可连通 ${reach} 个${min:+（最低延迟 ${min}ms）}，满足限制条件（$(limits_desc)）${pass} 个"
+  echo "  测了 $1 个 IP：可连通 ${reach} 个${min:+（最低延迟 ${min}ms）}，满足限制条件（$(limits_desc)）${pass} 个"
   SCAN_NOTE="可连通 ${reach}${min:+（最低 ${min}ms）}，满足 $(limits_desc) 的 ${pass} 个"
   # 种子单独统计：到底是连不上、超出限制，还是被官方 IP 比下去了
   if [[ "$MODE" != check && -s seeds.txt ]]; then
@@ -826,44 +961,80 @@ pick_candidates() {
   fi
 }
 
-# ---------- 历史：track.csv 记下每次测到的每个 IP（时间,是否晚高峰,IP,延迟,丢包,速度） ----------
+# ---------- 历史：$TRACK（同一个 CDN 的实例共用）记下每次测到的每个 IP ----------
+# 格式：时间,是否晚高峰,IP,延迟,丢包,下载,上传（没测的方向留空）
 # 用途：① 排名用近 TRACK_DAYS 天同一时段的中位数，偶然一次测得快的不会压过一直稳定的；
-#       ② 晚高峰表现最好的几个 IP 每次都进候选（PROVEN_KEEP），好 IP 跨天积累，不用每晚重新淘金
+#       ② 晚高峰表现最好的几个 IP 每次都进候选（PROVEN_KEEP），好 IP 跨天积累，不用每晚重新淘金；
+#       ③ 面板 / 简报里本轮没测的方向，显示这个 IP 上次测到的值
+# 第一次运行时从旧版（每个目标一份）的 track.csv 导入，并丢掉延迟低于 LAT_SANE 的假数据（测速被代理接管时记下的）
+track_init() {
+  mkdir -p "$SHARED"
+  [[ -f "$TRACK" ]] && return 0
+  local old="$STATE_DIRECTORY/$CFST_CDN/track.csv" rk=""
+  if [[ -s "$old" ]]; then
+    rk=$(awk 'NR == 1 { print $5 }' "$STATE_DIRECTORY/$CFST_CDN/top.csv" 2>/dev/null) || rk=""
+    [[ -z "$rk" && "$CFST_TARGET" == "$CFST_CDN" ]] && rk=$RANK_BY     # 旧版同名目标，配置没变
+    awk -F, -v OFS=, -v rk="$rk" -v sane="$LAT_SANE" '$4 + 0 >= sane + 0 {
+        sp = $6; print $1, $2, $3, $4, $5, (rk == "download" ? sp : ""), (rk == "upload" ? sp : "") }' "$old" > "$TRACK"
+    echo "  历史：从旧版导入 $(wc -l < "$TRACK") 条（丢掉了 $(( $(wc -l < "$old") - $(wc -l < "$TRACK") )) 条延迟低于 ${LAT_SANE}ms 的假数据）"
+    mv "$old" "$old.imported"
+  else
+    : > "$TRACK"
+  fi
+}
+# 一行结果的下载 / 上传速度（按 RANK_BY：download 第 6 列是下载，upload 第 6 列是上传，mixed 第 6 列下载、第 9 列上传）
 track_add() {
-  (( TRACK_DAYS > 0 )) && [[ -s result.csv ]] || return 0
+  [[ -s result.csv ]] || return 0          # TRACK_DAYS=0 也记（面板要显示当前 IP 上次测到的值），只是排名不用历史
   local now pk
   now=$(date +%s); pk=$(is_peak && echo 1 || echo 0)
-  awk -F, -v OFS=, -v now="$now" -v pk="$pk" -v m="$METRIC" \
-    'NR > 1 { sp = $6; sub(/\r$/, "", sp); print now, pk, $1, $5 + 0, $4 + 0, (m != "" ? sp + 0 : "") }' result.csv >> track.csv
-  awk -F, -v cut=$((now - TRACK_DAYS * 86400)) '$1 >= cut' track.csv | tail -n 20000 > track.tmp && mv track.tmp track.csv
+  awk -F, -v OFS=, -v now="$now" -v pk="$pk" -v rk="$RANK_BY" -v sane="$LAT_SANE" '
+    NR > 1 && $4 + 0 < 1 && $5 + 0 >= sane + 0 { sp = $6; sub(/\r$/, "", sp); ul = $9; sub(/\r$/, "", ul)
+      d = (rk == "download" || rk == "mixed") ? sp : ""; u = (rk == "upload") ? sp : (rk == "mixed" ? ul : "")
+      print now, pk, $1, $5 + 0, $4 + 0, d, u }' result.csv >> "$TRACK"
+  track_trim
+}
+track_trim() {
+  awk -F, -v cut=$(( $(date +%s) - (TRACK_DAYS > 0 ? TRACK_DAYS : 1) * 86400 )) '$1 >= cut' "$TRACK" | tail -n 30000 > "$TRACK.tmp" && mv "$TRACK.tmp" "$TRACK"
 }
 # 把 result.csv 的延迟、丢包、速度换成近 TRACK_DAYS 天同一时段的统计值，第 8 列写样本数。
 # 本轮连不上（丢包 1）或测速为 0 的保留本轮的值：现在不能用的，历史再好也不选
 track_smooth() {
-  (( TRACK_DAYS > 0 )) && [[ -s track.csv && -s result.csv ]] || return 0
+  (( TRACK_DAYS > 0 )) && [[ -s "$TRACK" && -s result.csv ]] || return 0
   local pk; pk=$(is_peak && echo 1 || echo 0)
-  awk -F, -v OFS=, -v pk="$pk" -v m="$METRIC" '
+  awk -F, -v OFS=, -v pk="$pk" -v rk="$RANK_BY" '
     function med(s,   a, n, i, j, x) {
       n = split(s, a, " ")
       for (i = 2; i <= n; i++) { x = a[i] + 0; for (j = i - 1; j >= 1 && a[j] + 0 > x; j--) a[j + 1] = a[j]; a[j + 1] = x }
       return (n % 2) ? a[(n + 1) / 2] + 0 : (a[n / 2] + a[n / 2 + 1]) / 2 }
-    FILENAME == ARGV[1] { if ($2 == pk) { L[$3] = L[$3] " " $4; S[$3] += $5; N[$3]++; if (m != "") P[$3] = P[$3] " " $6 }; next }
+    FILENAME == ARGV[1] { if ($2 == pk) { L[$3] = L[$3] " " $4; S[$3] += $5; N[$3]++
+        if ($6 != "") D[$3] = D[$3] " " $6; if ($7 != "") U[$3] = U[$3] " " $7 }; next }
     FNR == 1 { print; next }
-    { ip = $1; sp = $6; sub(/\r$/, "", sp); c = $7; sub(/\r$/, "", c); $7 = c
-      if ((ip in N) && N[ip] > 1 && $4 + 0 < 1 && (m == "" || sp + 0 > 0)) {
+    { ip = $1; sp = $6; sub(/\r$/, "", sp); c = $7; sub(/\r$/, "", c); $7 = c; ul = $9; sub(/\r$/, "", ul)
+      ok = ($4 + 0 < 1) && (rk == "latency" || sp + 0 > 0) && (rk != "mixed" || ul + 0 > 0)
+      if ((ip in N) && N[ip] > 1 && ok) {
         $4 = sprintf("%.2f", S[ip] / N[ip]); $5 = sprintf("%.2f", med(L[ip]))
-        if (m != "") $6 = sprintf("%.2f", med(P[ip])) }
-      $8 = (ip in N) ? N[ip] : 1; print }' track.csv result.csv > result.tmp && mv result.tmp result.csv
-  echo "  排名用近 ${TRACK_DAYS} 天$([[ $pk == 1 ]] && echo 晚高峰 || echo 非高峰)的测量（延迟${METRIC:+、速度}取中位数，丢包取平均；样本数见结果最后一列）"
+        if (rk == "download" || rk == "mixed") { if (ip in D) $6 = sprintf("%.2f", med(D[ip])) }
+        if (rk == "upload") { if (ip in U) $6 = sprintf("%.2f", med(U[ip])) }
+        if (rk == "mixed") { if (ip in U) $9 = sprintf("%.2f", med(U[ip])) } }
+      $8 = (ip in N) ? N[ip] : 1; print }' "$TRACK" result.csv > result.tmp && mv result.tmp result.csv
+  echo "  排名用近 ${TRACK_DAYS} 天$([[ $pk == 1 ]] && echo 晚高峰 || echo 非高峰)的测量（延迟${METRIC:+、速度}取中位数，丢包取平均；样本数见结果里的 n=）"
 }
 # 晚高峰（没设高峰时段就是全部时间）历史表现最好的 PROVEN_KEEP 个 IP，至少有 2 次样本：
-# 按速度时比平均速度，只看延迟时先比平均丢包、再比平均延迟
+# 按速度时比平均速度（mixed 比上下行里较小的那个），只看延迟时先比平均丢包、再比平均延迟
 proven_ips() {
-  (( TRACK_DAYS > 0 && PROVEN_KEEP > 0 )) && [[ -s track.csv ]] || return 0
+  (( TRACK_DAYS > 0 && PROVEN_KEEP > 0 )) && [[ -s "$TRACK" ]] || return 0
   local pk=""; [[ "$PEAK_HOURS" == *-* ]] && pk=1
-  awk -F, -v pk="$pk" -v m="$METRIC" '(pk == "" || $2 == pk) { N[$3]++; L[$3] += $4; S[$3] += $5; P[$3] += $6 }
-    END { for (ip in N) if (N[ip] >= 2) printf "%s %.4f\n", ip, (m != "") ? -P[ip] / N[ip] : S[ip] / N[ip] * 10000 + L[ip] / N[ip] }' track.csv \
+  awk -F, -v pk="$pk" -v rk="$RANK_BY" '(pk == "" || $2 == pk) {
+      if (rk == "latency") { N[$3]++; L[$3] += $4; S[$3] += $5; next }
+      v = (rk == "download") ? $6 : (rk == "upload") ? $7 : (($6 == "" || $7 == "") ? "" : ($6 + 0 < $7 + 0 ? $6 : $7))
+      if (v != "") { N[$3]++; P[$3] += v } }
+    END { for (ip in N) if (N[ip] >= 2) printf "%s %.4f\n", ip, (rk != "latency") ? -P[ip] / N[ip] : S[ip] / N[ip] * 10000 + L[ip] / N[ip] }' "$TRACK" \
     | sort -k2,2g | awk -v n="$PROVEN_KEEP" 'NR <= n { print $1 }'
+}
+# 某个 IP 某一项最近一次的测量（列：4 延迟 5 丢包 6 下载 7 上传）→ 「值 时间」，没有输出空
+last_known() {
+  [[ -s "$TRACK" ]] || return 0
+  awk -F, -v ip="$1" -v c="$2" '$3 == ip && $c != "" { v = $c; t = $1 } END { if (t != "") print v, t }' "$TRACK"
 }
 # 把历史表现好、本轮也通过了延迟筛选的 IP 加进候选（已经在候选里的不重复）
 add_proven() {
@@ -911,18 +1082,19 @@ reping_candidates() {
   rm -f reping.txt reping.csv
 }
 
-# 上传测速：对 candidates.csv 里每个 IP 用 curl 直连上传 UP_SECONDS 秒，结果写到 result.csv
+# 上传测速：对 candidates.csv（或第 2 个参数给的文件）里每个 IP 用 curl 直连上传 UP_SECONDS 秒，结果写到第 1 个参数（默认 result.csv）
 upload_pass() {
+  local out=${1:-result.csv} cands=${2:-candidates.csv} secs=${3:-$UP_SECONDS}
   local scheme rest hostport host port addr n=0 total row ip lat r rc code size tt pre tcp sp full g
   scheme=${UPLOAD_URL%%://*}; rest=${UPLOAD_URL#*://}; hostport=${rest%%/*}
   host=${hostport%%:*}; port=${hostport#*:}
   [[ "$port" == "$hostport" ]] && { [[ "$scheme" == http ]] && port=80 || port=443; }
   truncate -s 64M upload.bin      # 稀疏文件，不占磁盘空间
   full=$(stat -c %s upload.bin)
-  total=$(wc -l < candidates.csv)
+  total=$(wc -l < "$cands")
   UP_OK=0; UP_ERR=""
-  echo "上传测速: ${total} 个 IP，每个 ${UP_SECONDS}s，地址 ${UPLOAD_URL}"
-  head -n1 latency.csv > result.csv
+  echo "上传测速: ${total} 个 IP，每个 ${secs}s，地址 ${UPLOAD_URL}"
+  echo 'IP 地址,已发送,已接收,丢包率,平均延迟,上传速度(MB/s),地区码' > "$out"
   while IFS= read -r row; do
     n=$((n + 1))
     IFS=, read -r ip _ _ _ lat _ <<<"$row"
@@ -932,7 +1104,7 @@ upload_pass() {
     r=$(curl -sS -v --noproxy '*' -o /dev/null \
           -w '%{http_code} %{size_upload} %{time_total} %{time_pretransfer}' \
           -H 'Expect:' -H 'Content-Type: application/octet-stream' \
-          --resolve "$host:$port:$addr" --connect-timeout 5 -m $((UP_SECONDS + 3)) \
+          --resolve "$host:$port:$addr" --connect-timeout 5 -m $((secs + 3)) \
           -X POST -T upload.bin "$UPLOAD_URL" 2>curl.err) || rc=$?
     read -r code size tt pre <<<"${r:-000 0 0 0}"
     tcp=0; grep -q '^\* Connected to' curl.err && tcp=1   # curl 把 TLS 握手也算进"连接"，只能从详细日志看 TCP 连没连上
@@ -963,22 +1135,55 @@ upload_pass() {
       UP_OK=$((UP_OK + 1))
       echo "  [上传 ${n}/${total}] $(printf '%-16s %7sms' "$ip" "$lat")${g:+ $g}  ${sp} MB/s"
     fi
-    awk -F, -v OFS=, -v sp="$sp" '{ $6 = sp; print }' <<<"$row" >> result.csv
-  done < candidates.csv
+    awk -F, -v OFS=, -v sp="$sp" '{ $6 = sp; print }' <<<"$row" >> "$out"
+  done < "$cands"
   rm -f upload.bin curl.err
 }
 
 # 对 candidates.csv 测速（或只按延迟），结果写到 result.csv，并排好序
+# download_pass 输出 候选文件 [秒数] —— cfst 下载测速（候选已按限制条件筛过，这里不让 cfst 再筛一遍）
+download_pass() {
+  local out=$1 n args=() i
+  cut -d, -f1 "$2" > dl.txt; n=$(wc -l < dl.txt)
+  for ((i = 0; i < ${#LAT_ARGS[@]}; i++)); do        # 指定秒数时替换 -dt
+    if [[ -n "${3:-}" && "${LAT_ARGS[i]}" == -dt ]]; then i=$((i + 1)); continue; fi
+    args+=("${LAT_ARGS[i]}")
+  done
+  [[ -n "${3:-}" ]] && args+=(-dt "$3")
+  echo "下载测速: ${n} 个 IP"
+  run_cfst "$out" "${args[@]}" -f dl.txt -dn "$n"
+  [[ -s "$out" ]] || echo 'IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码' > "$out"
+  rm -f dl.txt
+}
+
+# mixed：下载、上传各测一遍，result.csv 第 6 列下载、第 9 列上传。候选的延迟、丢包以 candidates.csv 为准
+mixed_pass() {
+  download_pass mix.dl.csv candidates.csv "$MIX_DT"
+  upload_pass mix.ul.csv
+  awk -F, -v OFS=, '
+    FILENAME == ARGV[1] { if (FNR > 1) { d[$1] = sprintf("%.2f", $6); c[$1] = $7 }; next }
+    FILENAME == ARGV[2] { if (FNR > 1) u[$1] = sprintf("%.2f", $6); next }
+    FNR == 1 { print "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,样本数,上传速度(MB/s),短板分"; next }
+    { cc = ($1 in c) ? c[$1] : "N/A"; sub(/\r$/, "", cc)
+      print $1, $2, $3, $4, $5, (($1 in d) ? d[$1] : 0), cc, "", (($1 in u) ? u[$1] : 0), "" }' \
+    mix.dl.csv mix.ul.csv <(echo header; cat candidates.csv) > result.csv
+  rm -f mix.dl.csv mix.ul.csv
+}
+
+# mixed 的短板分：下载、上传各除以本轮该方向的最高值，取较小的那个（0~1），写到第 10 列
+mix_score() {
+  awk -F, -v OFS=, 'NR == FNR { if (FNR > 1) { if ($6 + 0 > md) md = $6 + 0; if ($9 + 0 > mu) mu = $9 + 0 }; next }
+    FNR == 1 { print; next }
+    { a = (md > 0) ? ($6 + 0) / md : 0; b = (mu > 0) ? ($9 + 0) / mu : 0; $10 = sprintf("%.3f", (a < b) ? a : b); print }' \
+    result.csv result.csv > result.tmp && mv result.tmp result.csv
+}
+
 speed_test() {
-  local n
   case "$RANK_BY" in
     latency) { head -n1 latency.csv; cat candidates.csv; } > result.csv ;;
     upload)  upload_pass ;;
-    download)
-      cut -d, -f1 candidates.csv > candidates.txt
-      n=$(wc -l < candidates.txt)
-      echo "下载测速: ${n} 个 IP"
-      run_cfst result.csv "${LAT_ARGS[@]}" -f candidates.txt -dn "$n" ;;   # 候选已按限制条件筛过，这里不让 cfst 再筛一遍
+    download) download_pass result.csv candidates.csv ;;
+    mixed)   mixed_pass ;;
   esac
   fill_colo
   [[ $(rows result.csv) -ge 1 ]] || return 0
@@ -986,6 +1191,25 @@ speed_test() {
   [[ "$MODE" == check ]] || track_smooth
   if [[ -z "$METRIC" ]]; then   # 只看延迟：丢包少的在前，同丢包延迟低的在前
     { head -n1 result.csv; tail -n +2 result.csv | sort -t, -k4,4g -k5,5g -s; } > result.tmp && mv result.tmp result.csv
+    return 0
+  fi
+  if [[ "$RANK_BY" == mixed ]]; then
+    mix_score
+    # 丢包比最好的高出 LOSS_MARGIN 以上的排到后面（丢包对上下行都伤）；其余按短板分从高到低
+    awk -F, -v OFS=, -v lm="$LOSS_MARGIN" 'NR == FNR { if (FNR > 1 && (m == "" || $4 + 0 < m)) m = $4 + 0; next }
+      FNR == 1 { print "0,0," $0; next } { print (($4 + 0 > m + lm + 1e-9) ? 1 : 0) "," (-$10) "," $0 }' result.csv result.csv \
+      | { IFS= read -r h; echo "${h#0,0,}"; sort -t, -k1,1n -k2,2g -s | cut -d, -f3-; } > result.tmp && mv result.tmp result.csv
+    FASTEST=$(sed -n 2p result.csv | cut -d, -f1)
+    if awk -v t="$SPEED_TOLERANCE" 'BEGIN{exit !(t+0>0)}'; then   # 短板分在第一名的容差以内的，选丢包少、延迟低的
+      awk -F, -v tol="$SPEED_TOLERANCE" '
+        NR == 1 { print; next }
+        { row[++n] = $0; sc[n] = $10 + 0; la[n] = $5 + 0; lo[n] = $4 + 0 }
+        END {
+          pick = 1
+          for (i = 2; i <= n; i++) if (lo[i] <= lo[1] && sc[i] >= sc[1] * (1 - tol / 100) && (lo[i] < lo[pick] || (lo[i] == lo[pick] && la[i] < la[pick]))) pick = i
+          print row[pick]; for (i = 1; i <= n; i++) if (i != pick) print row[i]
+        }' result.csv > result.tmp && mv result.tmp result.csv
+    fi
     return 0
   fi
   # 按速度从高到低排序（表头保持在第一行）
@@ -1013,7 +1237,7 @@ colo_target() {   # 输出 "host port"：用测速地址的域名；没有就用
   local u="" rest hostport host port
   if [[ "$RANK_BY" == upload && -n "$UPLOAD_URL" ]]; then u=$UPLOAD_URL
   else u=$(grep -oE -- '-url [^ ]+' <<<" $CFST_ARGS " | cut -d' ' -f2 || true); fi
-  [[ -n "$u" ]] || { [[ "$CFST_TARGET" == cloudflare ]] && u="https://speed.cloudflare.com/" || return 1; }
+  [[ -n "$u" ]] || { [[ "$CFST_CDN" == cloudflare ]] && u="https://speed.cloudflare.com/" || return 1; }
   rest=${u#*://}; hostport=${rest%%/*}; host=${hostport%%:*}; port=${hostport#*:}
   [[ "$port" == "$hostport" ]] && { [[ "$u" == http://* ]] && port=80 || port=443; }
   echo "$host $port $([[ "$u" == http://* ]] && echo http || echo https)"
@@ -1054,23 +1278,43 @@ fill_colo() {
 }
 
 print_results() {
-  echo "结果（IP / 延迟ms / 丢包${METRIC:+ / ${METRIC}MB/s}）："
+  if [[ "$RANK_BY" == mixed ]]; then echo "结果（IP / 延迟ms / 丢包 / 下载MB/s / 上传MB/s / 短板分）："
+  else echo "结果（IP / 延迟ms / 丢包${METRIC:+ / ${METRIC}MB/s}）："; fi
   touch origin.map
-  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v cur="$OLD_IP" '
+  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v rk="$RANK_BY" -v cur="$OLD_IP" '
     FILENAME == ARGV[1] { lab[$1] = $2; next }
     FNR > 1 && FNR <= 13 {
     g = (s+0>0) ? (($5+0 < s+0) ? "  <" s "ms" : "  ≥" s "ms") : ""
     c = ($1 == cur) ? "  ← 当前" : ""
     l = "  " (($1 in lab) ? lab[$1] : "官方")
     n = ($8 != "") ? "  n=" $8 : ""
-    if (m != "") printf "  %-16s %8s %6s %8s%s%s%s%s\n", $1, $5, $4, $6, g, l, n, c
+    if (rk == "mixed") printf "  %-16s %8s %6s %8s %8s %6s%s%s%s%s\n", $1, $5, $4, $6, $9, $10, g, l, n, c
+    else if (m != "") printf "  %-16s %8s %6s %8s%s%s%s%s\n", $1, $5, $4, $6, g, l, n, c
     else         printf "  %-16s %8s %6s%s%s%s%s\n", $1, $5, $4, g, l, n, c }' origin.map result.csv
 }
 
-# 读一行结果到 IP / LAT / LOSS / SPEED / GROUP
+# 读一行结果到 IP / LAT / LOSS / SPEED / DL / UL / SCORE / GROUP。
+# SPEED 是排名用的速度：download = 下载，upload = 上传，mixed = 上下行里较小的那个（短板）
 load_row() {
-  IFS=, read -r IP _ _ LOSS LAT SPEED _ <<<"$1"
-  SPEED="${SPEED%$'\r'}"; SPEED="${SPEED:-0}"; GROUP=$(group_of "$LAT")
+  local c8
+  IFS=, read -r IP _ _ LOSS LAT SPEED _ c8 UL SCORE _ <<<"$1"
+  SPEED="${SPEED%$'\r'}"; SPEED="${SPEED:-0}"; UL="${UL%$'\r'}"; SCORE="${SCORE%$'\r'}"; GROUP=$(group_of "$LAT")
+  DL=""
+  case "$RANK_BY" in
+    download) DL=$SPEED; UL="" ;;
+    upload)   UL=$SPEED ;;
+    mixed)    DL=$SPEED; UL=${UL:-0}; SPEED=$(awk -v a="$DL" -v b="$UL" 'BEGIN{ print (a+0 < b+0) ? a : b }') ;;
+    *)        SPEED=""; UL="" ;;
+  esac
+}
+
+# 选中 IP 的速度，一段文字：「  下载 6.2MB/s」「  下 6.2 / 上 3.1 MB/s」，只看延迟时为空
+speed_text() {
+  case "$RANK_BY" in
+    mixed) echo "  下 ${DL:-0} / 上 ${UL:-0} MB/s" ;;
+    latency) ;;
+    *) echo "  ${METRIC} ${SPEED}MB/s" ;;
+  esac
 }
 
 # 本轮官方扫描最佳 vs 种子最佳，写进日志、简报和 history.csv（stats 命令用它来汇总）
@@ -1079,12 +1323,13 @@ record_compare() {
   read -r oi ov si ss sv < <(awk -F, -v m="$RANK_BY" '
     FILENAME == ARGV[1] { lab[$1] = $2; next }
     FNR > 1 { l = ($1 in lab) ? lab[$1] : "官方"; c = (l ~ /^种子/) ? "s" : "o"
-      v = (m == "latency") ? $5 + 0 : $6 + 0
+      v = (m == "latency") ? $5 + 0 : (m == "mixed") ? (($6 + 0 < $9 + 0) ? $6 + 0 : $9 + 0) : $6 + 0
       if (m != "latency" && v <= 0) next
       if (!(c in bv) || (m == "latency" ? v < bv[c] : v > bv[c])) { bv[c] = v; bi[c] = $1; bl[c] = l } }
     END { printf "%s %s %s %s %s\n", ("o" in bi) ? bi["o"] : "-", ("o" in bv) ? bv["o"] : "-",
                   ("s" in bi) ? bi["s"] : "-", ("s" in bl) ? bl["s"] : "-", ("s" in bv) ? bv["s"] : "-" }' origin.map result.csv)
   if [[ "$RANK_BY" == latency ]]; then u=ms; val=$LAT; else u=MB/s; val=$SPEED; fi
+  [[ "$RANK_BY" == mixed ]] && u="MB/s（短板）"
   if [[ "$si" != - || -n "$SEEDS_DNS$SEEDS_URL" ]]; then
     COMPARE="官方最佳 $([[ $ov != - ]] && echo "$ov $u" || echo 无) · 种子最佳 $([[ $sv != - ]] && echo "$sv $u（${ss#种子:}）" || echo 无)"
     echo "对比: $COMPARE"
@@ -1093,15 +1338,15 @@ record_compare() {
   if (( $(wc -l < history.csv) > 6000 )); then tail -n 5000 history.csv > history.tmp && mv history.tmp history.csv; fi
 }
 
-# 这个目标正在用的主要参数，一行，写进日志和简报
+# 这个实例正在用的主要参数，一行，写进日志和简报
 config_brief() {
   local b args
-  case "$RANK_BY" in download) b="按下载" ;; upload) b="按上传 ${UP_SECONDS}s" ;; *) b="只看延迟" ;; esac
+  case "$RANK_BY" in download) b="按下载" ;; upload) b="按上传 ${UP_SECONDS}s" ;; mixed) b="上下行短板（上传 ${UP_SECONDS}s）" ;; *) b="只看延迟" ;; esac
   split_on && b+=" · 分段 ${LATENCY_SPLIT}ms"
   b+=" · 每段官方 ${PICK_PER_GROUP}"
   [[ -n "$SEEDS_DNS$SEEDS_URL" ]] && b+="+种子 ${SEED_PICK_PER_GROUP}"
   [[ -n "$METRIC" ]] && b+=" · 底线 ${MIN_SPEED}MB/s · 容差 ${SPEED_TOLERANCE}%"
-  [[ -z "$METRIC" ]] && b+=" · 丢包差 ${LOSS_MARGIN}"
+  [[ -z "$METRIC" || "$RANK_BY" == mixed ]] && b+=" · 丢包差 ${LOSS_MARGIN}"
   b+=" · 切换 ${SWITCH_MARGIN}% · 健康 ${HEALTH_RATIO}%"
   awk -v x="$HEALTH_LOSS" 'BEGIN{exit !(x+0 < 1)}' && b+="/丢包≤${HEALTH_LOSS}"
   (( RETEST_PINGS > 0 )) && b+=" · 复测 ${RETEST_PINGS} 次"
@@ -1119,11 +1364,15 @@ missing_reason() {
 }
 
 # 榜单快照 top.csv：Telegram /pool 列表和按钮切换都从这里读（第一行「# 时间 模式 是否晚高峰 RANK_BY」，
-# 之后每行「IP,机房,延迟,丢包,速度,来源,样本数」，最多 10 行）。按钮带着时间，榜单更新后旧按钮会失效
+# 之后每行「IP,机房,延迟,丢包,速度,来源,样本数,下载,上传」，最多 10 行；速度是排名用的，mixed 是上下行里较小的）。
+# 按钮带着时间，榜单更新后旧按钮会失效
 save_top() {
-  awk -F, -v OFS=, 'FILENAME == ARGV[1] { lab[$1] = $2; next }
-    FNR > 1 && FNR <= 11 { l = ($1 in lab) ? lab[$1] : "官方"; c = $7; sub(/\r$/, "", c); sp = $6; sub(/\r$/, "", sp)
-      print $1, c, $5 + 0, $4 + 0, sp, l, ($8 != "" ? $8 : 1) }' origin.map result.csv > top.tmp
+  awk -F, -v OFS=, -v rk="$RANK_BY" 'FILENAME == ARGV[1] { lab[$1] = $2; next }
+    FNR > 1 && FNR <= 11 { l = ($1 in lab) ? lab[$1] : "官方"; c = $7; sub(/\r$/, "", c); sp = $6; sub(/\r$/, "", sp); u = $9; sub(/\r$/, "", u)
+      d = ""; up = ""
+      if (rk == "download") d = sp; else if (rk == "upload") up = sp
+      else if (rk == "mixed") { d = sp; up = u; sp = (d + 0 < u + 0) ? d : u }
+      print $1, c, $5 + 0, $4 + 0, sp, l, ($8 != "" ? $8 : 1), d, up }' origin.map result.csv > top.tmp
   { echo "# $(date +%s) $MODE $(is_peak && echo 1 || echo 0) $RANK_BY"; cat top.tmp; } > top.csv
   rm -f top.tmp
 }
@@ -1140,17 +1389,18 @@ select_and_update() {
   print_results
   save_top
 
-  c=$(sed -n 2p result.csv); IFS=, read -r cip _ _ closs cl cs _ <<<"$c"; cs=${cs%$'\r'}
-  best=$(awk -F, -v ip="$FASTEST" 'NR>1 && $1==ip { print $6; exit }' result.csv)
+  c=$(sed -n 2p result.csv); IFS=, read -r cip _ _ closs cl cs _ _ cu csc _ <<<"$c"; cs=${cs%$'\r'}
+  best=$(awk -F, -v ip="$FASTEST" -v rk="$RANK_BY" 'NR>1 && $1==ip { print (rk == "mixed") ? $10 : $6; exit }' result.csv)
   k=""; [[ -n "$OLD_IP" ]] && k=$(row_of "$OLD_IP" result.csv)
-  ks=0; kl=0; kloss=1; [[ -n "$k" ]] && IFS=, read -r _ _ _ kloss kl ks _ <<<"$k" && ks=${ks%$'\r'}
+  local ku="" ksc=""
+  ks=0; kl=0; kloss=1; [[ -n "$k" ]] && IFS=, read -r _ _ _ kloss kl ks _ _ ku ksc _ <<<"$k" && ks=${ks%$'\r'}
 
   local why_missing=""; [[ -z "$k" && -n "$OLD_IP" ]] && why_missing=$(missing_reason)
   [[ -z "$OLD_IP" ]] && why_missing="还没有解析记录，新建"
   # Telegram 手动指定的 IP：保留期内只要它还能用（测到了、速度不为 0、没有全丢包）就不换走
   hold_until=$(state_get MANUAL_UNTIL); hold_until=${hold_until:-0}
   if [[ -n "$k" && "$(state_get MANUAL_IP)" == "$OLD_IP" ]] && (( $(date +%s) < hold_until )) \
-     && awk -v s="$ks" -v l="$kloss" -v m="$METRIC" 'BEGIN{exit !((m == "" || s+0 > 0) && l+0 < 1)}'; then
+     && awk -v s="$ks" -v u="${ku:-1}" -v l="$kloss" -v m="$METRIC" -v rk="$RANK_BY" 'BEGIN{exit !((m == "" || s+0 > 0) && (rk != "mixed" || u+0 > 0) && l+0 < 1)}'; then
     HOLD=1; action=keep
     WHY="Telegram 手动指定，保留到 $(date -d "@$hold_until" '+%H:%M')（发 /auto 提前恢复自动）"
   else
@@ -1158,9 +1408,23 @@ select_and_update() {
   read -r action WHY < <(awk -v mode="$RANK_BY" -v same="$([[ "$cip" == "$OLD_IP" ]] && echo 1)" -v miss="$why_missing" \
       -v kin="$([[ -n "$k" ]] && echo 1)" -v cs="$cs" -v cl="$cl" -v ks="$ks" -v kl="$kl" \
       -v closs="${closs:-0}" -v kloss="${kloss:-1}" -v lm="$LOSS_MARGIN" \
+      -v cu="${cu:-0}" -v ku="${ku:-0}" -v csc="${csc:-0}" -v ksc="${ksc:-0}" \
       -v best="${best:-0}" -v tol="$SPEED_TOLERANCE" -v m="$SWITCH_MARGIN" -v floor="$MIN_SPEED" 'BEGIN {
     if (same)  { print "keep 当前 IP 就是第一名"; exit }
     if (!kin)  { print "switch " miss; exit }
+    if (mode == "mixed") {
+      # 上下行都要：先看当前 IP 能不能用，再比丢包，最后比短板分（下载、上传各占本轮最高值的比例，取小的）
+      kmin = (ks + 0 < ku + 0) ? ks : ku; cmin = (cs + 0 < cu + 0) ? cs : cu
+      if (ks + 0 <= 0 || ku + 0 <= 0) { printf "switch 当前 IP 测速失败（下 %s / 上 %s MB/s）\n", ks, ku; exit }
+      if (kloss - closs >= lm - 1e-9) { printf "switch 丢包 %s → %s\n", kloss, closs; exit }
+      if (kmin + 0 < floor + 0 && cmin + 0 >= floor + 0) { printf "switch 当前 IP 较慢的方向只有 %s MB/s，低于底线 %s\n", kmin, floor; exit }
+      if (csc + 0 >= ksc * (1 + m/100) && ksc + 0 > 0 || ksc + 0 <= 0 && csc + 0 > 0) {
+        printf "switch 短板 %.0f%% → %.0f%%（下 %s / 上 %s → 下 %s / 上 %s MB/s）\n", ksc * 100, csc * 100, ks, ku, cs, cu; exit }
+      if (tol + 0 > 0 && ksc + 0 >= best * (1 - tol/100) && cl + 0 <= kl * (1 - m/100)) {
+        printf "switch 上下行相当（短板 %.0f%% vs %.0f%%），延迟 %s → %s ms\n", ksc * 100, csc * 100, kl, cl; exit }
+      printf "keep 第一名短板 %.0f%%，当前 %.0f%%（下 %s / 上 %s MB/s），未达切换门槛 %s%%\n", csc * 100, ksc * 100, ks, ku, m
+      exit
+    }
     if (mode == "latency") {
       # 只看延迟（上行用）：先比丢包，丢包差不多（相差小于 LOSS_MARGIN）再比延迟
       dl = kloss - closs
@@ -1184,14 +1448,14 @@ select_and_update() {
   [[ -n "$FASTEST" && "$IP" != "$FASTEST" && "$action" == switch ]] \
     && echo "（速度在最快的 ${SPEED_TOLERANCE}% 以内，选了丢包更少、延迟更低的这个；最快的是 ${FASTEST}）"
   SRC=$(label_of "$IP")
-  echo "选中: $IP  延迟 ${LAT}ms${GROUP:+（$GROUP）}  丢包 $LOSS${METRIC:+  ${METRIC} ${SPEED}MB/s}  来源 $SRC"
+  echo "选中: $IP  延迟 ${LAT}ms${GROUP:+（$GROUP）}  丢包 $LOSS$(speed_text)  来源 $SRC"
   echo "说明: $WHY"
   record_compare
 
   # 兜底底线：选中的 IP 速度为 0 或低于 MIN_SPEED 时不动现有解析（手动指定保留中的不受底线限制）
   if [[ -n "$METRIC" && -z "$HOLD" ]]; then
     if awk -v s="$SPEED" 'BEGIN{exit !(s+0<=0)}'; then
-      [[ "$RANK_BY" == upload && "$UP_OK" -eq 0 ]] \
+      [[ ( "$RANK_BY" == upload || "$RANK_BY" == mixed ) && "$UP_OK" -eq 0 ]] \
         && die "上传测速全部失败：${UP_ERR:-未知原因}（检查 UPLOAD_URL，或改成自建的上传地址），保留现有解析"
       die "${METRIC}速度全部为 0（测速地址可能不可用），保留现有解析"
     elif awk -v s="$SPEED" -v m="$MIN_SPEED" 'BEGIN{exit !(s+0<m+0)}'; then
@@ -1200,7 +1464,7 @@ select_and_update() {
     fi
   fi
 
-  state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT"
+  state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT" "BASE_DL=$DL" "BASE_UL=$UL"
   if [[ "$IP" == "$OLD_IP" ]]; then
     KIND=unchanged
     echo "解析保持 $IP，无需更新"
@@ -1248,6 +1512,21 @@ do_check() {
       KIND=healthy; echo "健康：$WHY"; return
     fi
     echo "变差：延迟 ${LAT} ms，基准 ${base_lat} ms"; NEXT=pool; return
+  fi
+
+  if [[ "$RANK_BY" == mixed ]]; then
+    # 上下行各自对比自己的基准：任何一个方向掉到 max(基准 × HEALTH_RATIO, MIN_SPEED) 以下就算变差
+    local bd bu nd nu
+    bd=$(state_get BASE_DL); bu=$(state_get BASE_UL); [[ "$base_ip" == "$OLD_IP" ]] || { bd=""; bu=""; }
+    nd=$(awk -v b="${bd:-0}" -v r="$HEALTH_RATIO" -v f="$MIN_SPEED" 'BEGIN{ n = b * r / 100; if (n < f+0) n = f+0; printf "%.2f", n }')
+    nu=$(awk -v b="${bu:-0}" -v r="$HEALTH_RATIO" -v f="$MIN_SPEED" 'BEGIN{ n = b * r / 100; if (n < f+0) n = f+0; printf "%.2f", n }')
+    if awk -v d="$DL" -v u="$UL" -v a="$nd" -v b="$nu" 'BEGIN{exit !(d+0 > 0 && u+0 > 0 && d+0 >= a+0 && u+0 >= b+0)}'; then
+      WHY="下载 ${DL} / 上传 ${UL} MB/s${bd:+，基准 ${bd} / ${bu}}，健康线 ${nd} / ${nu}"
+      [[ -n "$bd" ]] || state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT" "BASE_DL=$DL" "BASE_UL=$UL"
+      KIND=healthy; echo "健康：$WHY"; return
+    fi
+    echo "变差：下载 ${DL} / 上传 ${UL} MB/s，健康线 ${nd} / ${nu}${bd:+（基准 ${bd} / ${bu} 的 ${HEALTH_RATIO}%）}"
+    NEXT=pool; return
   fi
 
   need=$(awk -v b="${base_sp:-0}" -v r="$HEALTH_RATIO" -v f="$MIN_SPEED" \
@@ -1309,7 +1588,7 @@ expand_24() {
     { print }'
 }
 
-# 设了 IPLIST_URL 的目标（如 CloudFront）：每天从官方地址更新一次 IP 列表，存到状态目录
+# 设了 IPLIST_URL 的实例（如 CloudFront）：每天从官方地址更新一次 IP 列表，存到状态目录
 prepare_iplist() {
   [[ -n "$IPLIST_URL" ]] || return 0
   local f="$WORK/iplist.txt" raw="" list="" n
@@ -1330,6 +1609,44 @@ prepare_iplist() {
     fi
   fi
   CFST_IPFILE="$f"
+}
+
+# 全量扫描的延迟测速，同一个 CDN 的实例共用：scan.txt（官方网段这一批）的结果存到 $SHARED，
+# SHARE_TTL 秒内另一个实例用同样的扫描列表和参数做全量时直接拿来用，不再扫一遍几千个 IP（发包量不随实例数翻倍）。
+# extra.txt（种子、这个实例的当前 IP、榜单、历史好的）里扫描结果没有的，每次单独测，合并进 latency.all.csv
+SHARE_TTL=1800
+shared_scan() {
+  local key args=() i now REUSED=""
+  for ((i = 0; i < ${#LAT_ARGS[@]}; i++)); do      # 只和延迟测速有关的参数进 key（-url / -dt / -dn / -sl 不影响）
+    case "${LAT_ARGS[i]}" in -url|-dt|-dn|-sl) i=$((i + 1)) ;; *) args+=("${LAT_ARGS[i]}") ;; esac
+  done
+  key=$( { sort -u scan.txt; echo "${args[*]}"; } | cksum | cut -d' ' -f1)
+  now=$(date +%s); mkdir -p "$SHARED"
+  # 只沿用别的实例做的（自己刚扫过又手动 full，是想要新结果）
+  local by=""; [[ -f "$SHARED/scan.key" ]] && read -r _ by < "$SHARED/scan.key"
+  if [[ -s "$SHARED/scan.csv" && "$(cut -d' ' -f1 "$SHARED/scan.key" 2>/dev/null)" == "$key" && -n "$by" && "$by" != "$CFST_TARGET" ]] \
+     && (( now - $(stat -c %Y "$SHARED/scan.csv") < SHARE_TTL )); then
+    cp "$SHARED/scan.csv" latency.all.csv; REUSED=1
+    echo "  沿用 $(( (now - $(stat -c %Y "$SHARED/scan.csv")) / 60 )) 分钟前同一 CDN 另一个实例（${by}）的全量扫描结果（$(rows latency.all.csv) 个可连通），不再重扫"
+  else
+    run_cfst latency.all.csv "${LAT_ARGS[@]}" -f scan.txt -dd
+    [[ -s latency.all.csv ]] || : > latency.all.csv
+    cp latency.all.csv "$SHARED/scan.csv"; echo "$key $CFST_TARGET" > "$SHARED/scan.key"
+  fi
+  # 沿用时，extra 里的全部重测（扫描结果是别的实例当时测的）；新扫描时只测扫描里没覆盖的
+  if [[ -n "${REUSED:-}" ]]; then cp extra.txt extra.need
+    awk -F, 'FILENAME == ARGV[1] { s[$1] = 1; next } FNR == 1 || !($1 in s)' extra.txt latency.all.csv > latency.tmp && mv latency.tmp latency.all.csv
+  else awk -F, 'FILENAME == ARGV[1] { if (FNR > 1) s[$1] = 1; next } !($1 in s)' latency.all.csv extra.txt > extra.need; fi
+  if [[ -s extra.need ]]; then
+    run_cfst extra.csv "${LAT_ARGS[@]}" -f extra.need -dd
+    if [[ -s extra.csv ]]; then
+      if [[ -s latency.all.csv ]]; then tail -n +2 extra.csv >> latency.all.csv; else cp extra.csv latency.all.csv; fi
+    fi
+  fi
+  if [[ -s latency.all.csv ]]; then   # 合并后重新按丢包、延迟排序
+    { head -n1 latency.all.csv; tail -n +2 latency.all.csv | sort -t, -k4,4g -k5,5g; } > latency.tmp && mv latency.tmp latency.all.csv
+  fi
+  rm -f extra.need extra.csv
 }
 
 # 全量扫描：官方网段（可抽样）+ 种子 + 上一轮榜单，测延迟，重建榜单，再测速选最好的
@@ -1353,12 +1670,15 @@ do_full() {
   fi
   rm -f all24.txt
   collect_seeds
-  cut -d, -f1 seeds.txt >> scan.txt
-  if [[ -n "$OLD_IP" ]]; then echo "$OLD_IP" >> scan.txt; fi        # 当前 IP 一定参加，好跟新候选比较
-  if [[ -s pool.csv ]]; then tail -n +2 pool.csv | cut -d, -f1 >> scan.txt; fi
-  proven_ips >> scan.txt
+  # 种子（解析结果随时在变）和这个实例自己的：当前 IP（一定参加，好跟新候选比较）、上一轮榜单、历史表现好的
+  { cut -d, -f1 seeds.txt
+    if [[ -n "$OLD_IP" ]]; then echo "$OLD_IP"; fi
+    if [[ -s pool.csv ]]; then tail -n +2 pool.csv | cut -d, -f1; fi
+    proven_ips; } | awk 'NF && !s[$0]++' > extra.txt
   echo "延迟测速（全量）: cfst $CFST_ARGS -dd"
-  ping_list scan.txt relax
+  shared_scan
+  lat_filter "$(sort -u scan.txt extra.txt | wc -l)" relax
+  rm -f extra.txt
   [[ $(rows latency.csv) -ge 1 ]] || die "延迟测速：扫描的 $(wc -l < scan.txt) 个 IP 全部连不上（TCP 端口 ${TP}），检查本机网络或 sing-box 的 exclude_uid"
   pick_candidates "$PICK_PER_GROUP"
   add_current
@@ -1377,12 +1697,14 @@ do_use() {
   [[ "${USE_RANK:-}" =~ ^[1-9][0-9]*$ ]] || die "没有指定第几名"
   line=$(sed -n "$((USE_RANK + 1))p" top.csv)
   [[ -n "$line" ]] || die "榜单里没有第 ${USE_RANK} 名"
-  IFS=, read -r ip cc lat loss sp src n <<<"$line"
-  IP=$ip; LAT=$lat; LOSS=$loss; SPEED=${sp:-0}; GROUP=$(group_of "$lat"); SRC=$src
+  local d u
+  IFS=, read -r ip cc lat loss sp src n d u <<<"$line"
+  IP=$ip; LAT=$lat; LOSS=$loss; SPEED=${sp:-0}; GROUP=$(group_of "$lat"); SRC=$src; DL=$d; UL=$u
+  [[ "$RANK_BY" == latency ]] && SPEED=""
   local hold_end=$(( $(date +%s) + MANUAL_HOLD * 60 ))
   WHY="Telegram 手动切到榜单第 ${USE_RANK} 名，保留到 $(date -d "@$hold_end" '+%H:%M')（发 /auto 提前恢复自动）"
   echo "手动切换: 第 ${USE_RANK} 名 $IP（$cc）"
-  state_set "MANUAL_IP=$IP" "MANUAL_UNTIL=$hold_end" "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT"
+  state_set "MANUAL_IP=$IP" "MANUAL_UNTIL=$hold_end" "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT" "BASE_DL=$DL" "BASE_UL=$UL"
   if [[ "$IP" == "$OLD_IP" ]]; then KIND=unchanged; echo "已经是这个 IP，只设置了保留时间"; return; fi
   BODY=$(jq -nc --arg t "$TYPE" --arg n "$CF_RECORD_NAME" --arg c "$IP" --argjson ttl "$CF_TTL" \
     '{type:$t, name:$n, content:$c, ttl:$ttl, proxied:false}')
@@ -1393,6 +1715,7 @@ do_use() {
 
 # ---------- 主流程 ----------
 mkdir -p "$WORK"; cd "$WORK"; touch origin.map
+track_init
 read -ra ARGS <<<"$CFST_ARGS"
 # 拆出延迟限制条件：cfst 延迟测速时不带它们，由脚本自己筛（见 ping_list）
 TL=9999; TLL=0; TLR=1; TP=443; LAT_ARGS=()
@@ -1407,16 +1730,16 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
 done
 [[ -n "$IPLIST_URL" && -s iplist.txt ]] && CFST_IPFILE="$WORK/iplist.txt"
 
-# 非 Cloudflare 目标的必填项检查（cfst 默认的下载测速地址在 Cloudflare 上，换 CDN 必须自己给）
-if [[ "$CFST_TARGET" != cloudflare ]]; then
-  P=$(target_prefix "$CFST_TARGET")
+# 非 Cloudflare 实例的必填项检查（cfst 默认的下载测速地址在 Cloudflare 上，换 CDN 必须自己给）
+P=$(target_prefix "$CFST_TARGET"); [[ "$CFST_TARGET" == cloudflare ]] && P=""
+if [[ "$CFST_CDN" != cloudflare ]]; then
   [[ -n "$IPLIST_URL" || -n "$CFST_IPFILE" ]] || die "[$TARGET_LABEL] 没有 IP 来源：请设置 ${P}_IPLIST_URL 或 ${P}_IPFILE"
-  if [[ "$RANK_BY" == download && " $CFST_ARGS " != *" -url "* ]]; then
+  if [[ ( "$RANK_BY" == download || "$RANK_BY" == mixed ) && " $CFST_ARGS " != *" -url "* ]]; then
     die "[$TARGET_LABEL] 下载测速需要在 ${P}_CFST_ARGS 里用 -url 指定一个该 CDN 上的测速文件"
   fi
-  if [[ "$RANK_BY" == upload && -z "$UPLOAD_URL" ]]; then
-    die "[$TARGET_LABEL] 上传测速需要设置 ${P}_UPLOAD_URL（该 CDN 上一个接受 POST 的地址）"
-  fi
+fi
+if [[ ( "$RANK_BY" == upload || "$RANK_BY" == mixed ) && -z "$UPLOAD_URL" ]]; then
+  die "[$TARGET_LABEL] 上传测速需要设置 ${P:+${P}_}UPLOAD_URL（该 CDN 上一个接受 POST 的地址）"
 fi
 
 if [[ "$MODE" == release ]]; then

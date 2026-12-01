@@ -9,7 +9,7 @@ ok()  { PASS=$((PASS + 1)); printf '  ✔ %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf '  ✘ %s\n' "$1"; [[ -n "${2:-}" ]] && printf '%s\n' "$2" | sed 's/^/      /'; }
 check() { if eval "$2"; then ok "$1"; else bad "$1" "$(tail -n 15 "$T/out.log" 2>/dev/null)"; fi; }
 
-# ---------- 假 cfst：按 $T/table（ip,延迟,丢包,速度,机房）出结果；网段按前三段匹配表里第一个 IP ----------
+# ---------- 假 cfst：按 $T/table（ip,延迟,丢包,下载,机房[,上传]）出结果；网段按前三段匹配表里第一个 IP ----------
 make_fakes() {
   mkdir -p "$T/bin" "$T/opt" "$T/state"
   cat > "$T/opt/cfst" <<'EOF'
@@ -21,7 +21,7 @@ rows=$(while read -r e; do
   [[ -n "$e" ]] || continue
   if [[ $e == */* ]]; then p=${e%.*}.; r=$(grep -m1 "^${p//./\\.}" "$T/table") || continue
   else r=$(grep -m1 "^${e//./\\.}," "$T/table") || continue; fi
-  IFS=, read -r ip lat loss sp colo <<<"$r"
+  IFS=, read -r ip lat loss sp colo _ <<<"$r"
   if [[ -n $dd ]]; then echo "$ip,4,4,$loss,$lat,0.00,N/A"; else echo "$ip,4,4,$loss,$lat,$sp,$colo"; fi
 done < "$f" | awk -F, '!s[$1]++')
 [[ -n "$rows" ]] || exit 0                      # 真 cfst 一个结果都没有时不写文件
@@ -32,8 +32,9 @@ EOF
   cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$T/argv.log"
-url=; hdr=; m=GET; data=; text=; head=; kb=; bin=; prev=
+url=; hdr=; m=GET; data=; text=; head=; kb=; bin=; prev=; res=; up=
 for a in "$@"; do
+  [[ $prev == --resolve ]] && res=$a; [[ $prev == -T ]] && up=1
   [[ $prev == -X ]] && m=$a; [[ $prev == --data ]] && data=$a
   [[ $prev == -H && $a == Authorization:* ]] && hdr=$a      # 老写法（token 在命令行里）也认，token 检查另外做
   [[ $prev == --data-urlencode && $a == text=* ]] && text=${a#text=}
@@ -48,6 +49,14 @@ for a in "$@"; do
   prev=$a
 done
 if [[ -n $head ]]; then printf 'HTTP/2 200\r\ncf-ray: 8abc-HKG\r\n'; exit 0; fi
+# 上传测速：--resolve 钉的 IP 查表，第 6 列是上传速度（没写就是下载的一半）；为 0 时模拟连不上
+if [[ -n $up ]]; then
+  ip=${res##*:}; ip=${ip#[}; ip=${ip%]}; echo "UPLOAD $ip" >> "$T/up.calls"
+  r=$(grep -m1 "^${ip//./\\.}," "$T/table"); IFS=, read -r _ _ _ sp _ ul <<<"$r"; ul=${ul:-$(awk -v s="${sp:-0}" 'BEGIN{print s/2}')}
+  if awk -v u="$ul" 'BEGIN{exit !(u+0 <= 0)}'; then echo "* connect fail" >&2; printf '000 0 0 0'; exit 7; fi
+  echo "* Connected to x" >&2
+  awk -v u="$ul" 'BEGIN{ s = 67108864; printf "200 %d %.4f 0.1000", s, s / (u * 1048576) + 0.1 }'; exit 0
+fi
 case "$url" in
   *dns.alidns.com*) n=$(sed -E 's/.*name=([^&]*).*/\1/' <<<"$url"); cat "$T/doh.$n" 2>/dev/null || echo '{"Status":3}' ;;
   *api.telegram.org/bot*/sendMessage)
@@ -85,7 +94,7 @@ fresh() {
   export RANK_BY=download LATENCY_SPLIT=150 PICK_PER_GROUP=3 MIN_SPEED=1 SPEED_TOLERANCE=0 SWITCH_MARGIN=20
   export CFST_ARGS="-tl 250 -dt 5" FULL_MIN_GAP=120 FULL_AT=00:00 PEAK_HOURS=""
   export TRACK_DAYS=0 PROVEN_KEEP=5 RETEST_PINGS=0 HEALTH_LOSS=1 LOSS_MARGIN=0.05 MANUAL_HOLD=240
-  unset SEEDS_DNS SEEDS_URL SEED_ALLOW_OUTSIDE SONDE_URL SONDE_TOKEN POOL_AT USE_RANK USE_STAMP BOT_ONCE IP_SAMPLE
+  unset SEEDS_DNS SEEDS_URL SEED_ALLOW_OUTSIDE SONDE_URL SONDE_TOKEN POOL_AT USE_RANK USE_STAMP BOT_ONCE IP_SAMPLE INSTANCES PROBE_SECONDS
 }
 run() { bash "$SCRIPT" "$@" >> "$T/out.log" 2>&1; }
 dns() { cat "$T/dns.cf.example.com"; }
@@ -193,8 +202,8 @@ check "结果里写了样本数" 'grep -q "n=5" "$T/out.log"'
 
 echo "历史表现好的 IP 每次都进候选（PROVEN_KEEP）"
 fresh; export TRACK_DAYS=7 PICK_PER_GROUP=1
-now=$(date +%s); mkdir -p "$T/state/cloudflare"
-for i in 1 2; do echo "$((now - i * 3600)),0,104.22.0.9,190,0,20.00" >> "$T/state/cloudflare/track.csv"; done
+now=$(date +%s); mkdir -p "$T/state/.shared/cloudflare"
+for i in 1 2; do echo "$((now - i * 3600)),0,104.22.0.9,190,0,20.00," >> "$T/state/.shared/cloudflare/track.csv"; done
 run full
 check "延迟排不进前 1 的历史好 IP 也进了候选" 'grep -q "历史表现好的 IP：加进候选 1 个" "$T/out.log"'
 check "按历史中位数它最快，选中它" '[[ $(dns) == 104.22.0.9 ]]'
@@ -282,6 +291,93 @@ rm -f "$T/cf_fail"; run full
 check "恢复后正常更新" '[[ $(dns) == 104.20.0.9 ]]'
 touch "$T/cf_fail"; run full
 check "恢复过一次后，再失败会重新通知" '(( $(tg_count 更新失败) == 2 ))'
+
+echo "上传模式：curl 直连每个候选上传"
+fresh; export RANK_BY=upload
+printf '%s\n' 104.17.0.9,52,0.00,8.00,HKG,2.00 104.18.0.9,175,0.00,7.60,LAX,1.00 104.19.0.9,60,0.00,6.00,HKG,6.00 > "$T/table"
+run full
+check "按上传选中 104.19.0.9" '[[ $(dns) == 104.19.0.9 ]]'
+export RANK_BY=download
+
+echo "mixed：上下行都测，按短板选"
+fresh; export RANK_BY=mixed SONDE_URL=https://sonde.example SONDE_TOKEN=sonde-SECRET
+# 104.20 下载最快但上传很差；104.19 两边都不错
+printf '%s\n' 104.17.0.9,52,0.00,8.00,HKG,2.00 104.19.0.9,60,0.00,7.00,HKG,5.00 104.20.0.9,170,0.00,12.00,SJC,1.00 \
+              104.21.0.9,80,0.00,3.00,NRT,6.00 > "$T/table"
+run full
+check "选中短板最好的 104.19.0.9" '[[ $(dns) == 104.19.0.9 ]]'
+check "说明写了短板" 'grep -q "说明: switch\|说明: 短板" "$T/out.log" || grep -q "短板" "$T/out.log"'
+check "简报前 5 名有上下行两列" 'grep -q "⬇" "$T/tg.log" && grep -q "按上下行短板" "$T/tg.log"'
+check "Sonde：当前 IP 有下载和上传" 'jq -e ".data.current.dl == 7 and .data.current.ul == 5" "$T/sonde.json" >/dev/null'
+check "Sonde：榜单行带 dl / ul" 'jq -e ".data.top[0].ul == 5" "$T/sonde.json" >/dev/null'
+check "Sonde：曲线有丢包、下载、上传" '[[ $(jq -r ".series | has(\"loss\") and has(\"dl\") and has(\"ul\")" "$T/sonde.json") == true ]]'
+run check
+check "mixed 巡检：上下行都达标算健康" 'grep -q "^健康：下载 7.00 / 上传 5.00" "$T/out.log"'
+printf '%s\n' 104.17.0.9,52,0.00,8.00,HKG,2.00 104.19.0.9,60,0.00,7.00,HKG,0.50 104.20.0.9,170,0.00,12.00,SJC,1.00 \
+              104.21.0.9,80,0.00,3.00,NRT,6.00 > "$T/table"
+run check
+check "mixed 巡检：上传掉到健康线以下就复测" 'grep -q "^变差：下载 7.00 / 上传 0.50" "$T/out.log"'
+unset SONDE_URL SONDE_TOKEN; export RANK_BY=download
+
+echo "实例：同一个 CDN 两个实例，各改各的记录，全量扫描共用"
+fresh; unset TARGETS CF_RECORD_NAME; export INSTANCES="cf-up cf-mix" SONDE_URL=https://sonde.example SONDE_TOKEN=sonde-SECRET
+export CF_UP_CDN=cloudflare CF_MIX_CDN=cloudflare CF_UP_RANK_BY=latency CF_UP_RECORD_NAME=up.example.com CF_MIX_RANK_BY=mixed CF_MIX_RECORD_NAME=mix.example.com
+echo 104.17.0.9 > "$T/dns.up.example.com"; echo 104.17.0.9 > "$T/dns.mix.example.com"
+printf '%s\n' 104.17.0.9,52,0.20,8.00,HKG,2.00 104.19.0.9,60,0.00,7.00,HKG,5.00 104.20.0.9,170,0.00,12.00,SJC,1.00 \
+              104.21.0.9,55,0.00,3.00,NRT,6.00 > "$T/table"
+run full
+check "cf-up 按丢包 / 延迟选了 104.21.0.9" '[[ $(cat "$T/dns.up.example.com") == 104.21.0.9 ]]'
+check "cf-mix 按短板选了 104.19.0.9" '[[ $(cat "$T/dns.mix.example.com") == 104.19.0.9 ]]'
+check "官方网段只扫了一遍" '(( $(scans) == 1 ))'
+check "第二个实例沿用了扫描结果" 'grep -q "沿用 0 分钟前同一 CDN 另一个实例（cf-up）的全量扫描结果" "$T/out.log"'
+check "状态目录按实例分" '[[ -s "$T/state/cf-up/state" && -s "$T/state/cf-mix/state" ]]'
+check "历史按 CDN 共用" '[[ -s "$T/state/.shared/cloudflare/track.csv" ]]'
+check "简报标题用实例名" 'grep -q "cf-up · " "$T/tg.log" && grep -q "cf-mix · " "$T/tg.log"'
+check "只看延迟的 Cloudflare 实例也查得到机房" 'awk "/cf-up · /,/-----/" "$T/tg.log" | grep -q "机房 <b>[A-Z]"'
+check "Sonde 来源用实例名" '[[ $(jq -r .source "$T/sonde.json") == cfst-ddns:cf-mix ]]'
+check "只看延迟的实例也显示当前 IP 的下载、上传（补测或共用历史）" 'awk "/cf-up · /,/-----/" "$T/tg.log" | grep -qE "⬇ [0-9].*⬆ [0-9]"'
+check "token 没出现在任何 curl 命令行里" '! grep -qE "SECRET" "$T/argv.log"'
+unset INSTANCES CF_UP_CDN CF_MIX_CDN CF_UP_RANK_BY CF_UP_RECORD_NAME CF_MIX_RANK_BY CF_MIX_RECORD_NAME SONDE_URL SONDE_TOKEN
+
+echo "测速流量被本机代理接管：不改 DNS，说清楚 exclude_uid"
+fresh; printf '%s\n' 104.17.0.9,1,0.00,80.00,ICN 104.18.0.9,1,0.00,80.00,ICN 104.20.0.9,1,0.00,90.00,ICN > "$T/table"
+run full
+check "DNS 没变" '[[ $(dns) == 104.17.0.9 ]]'
+check "失败原因提到 exclude_uid" 'grep -q "exclude_uid" "$T/tg.log"'
+check "假数据没记进历史" '[[ ! -s "$T/state/.shared/cloudflare/track.csv" ]]'
+
+echo "旧版历史导入：丢掉延迟 < 2ms 的假数据"
+fresh; export TRACK_DAYS=7; now=$(date +%s); mkdir -p "$T/state/cloudflare"
+for i in 1 2; do echo "$((now - i * 3600)),0,104.17.0.9,1,0,80.00" >> "$T/state/cloudflare/track.csv"
+                 echo "$((now - i * 3600)),0,104.19.0.9,61,0,6.00" >> "$T/state/cloudflare/track.csv"; done
+run full
+check "导入时丢掉了 2 条" 'grep -q "丢掉了 2 条延迟低于 2ms 的假数据" "$T/out.log"'
+check "共用历史里没有 1ms 的行" '! awk -F, "\$4 + 0 < 5" "$T/state/.shared/cloudflare/track.csv" | grep -q .'
+check "旧文件改名保留" '[[ -f "$T/state/cloudflare/track.csv.imported" ]]'
+export TRACK_DAYS=0
+
+echo "当前 IP 本轮没测的项：显示上次的值和多久前"
+fresh; export RANK_BY=latency PROBE_SECONDS=0 SONDE_URL=https://sonde.example SONDE_TOKEN=sonde-SECRET
+now=$(date +%s); mkdir -p "$T/state/.shared/cloudflare"
+echo "$((now - 3 * 3600)),0,104.21.0.9,80,0,9.50,4.20" > "$T/state/.shared/cloudflare/track.csv"
+printf '%s\n' 104.17.0.9,52,0.30,8.20,HKG 104.21.0.9,80,0.00,5.00,NRT > "$T/table"
+run full
+check "选了不丢包的 104.21.0.9" '[[ $(dns) == 104.21.0.9 ]]'
+check "简报写了 3 小时前的下载、上传" 'grep -q "⬇ 9.50（3 小时前） · ⬆ 4.20（3 小时前）" "$T/tg.log"'
+check "Sonde：dl_age 约 3 小时，延迟是本轮的" '[[ $(jq -r ".data.current.dl_age / 3600 | floor" "$T/sonde.json") == 3 && $(jq -r .data.current.lat_age "$T/sonde.json") == null ]]'
+check "Sonde：旧值不画进曲线" '[[ $(jq -r ".series | has(\"dl\")" "$T/sonde.json") == false && $(jq -r ".series | has(\"loss\")" "$T/sonde.json") == true ]]'
+unset SONDE_URL SONDE_TOKEN PROBE_SECONDS; export RANK_BY=download
+
+echo "全部失败保留现有解析时，也补测当前 IP"
+fresh; export MIN_SPEED=10
+printf '%s\n' 104.17.0.9,56,0.00,6.40,HKG,3.20 104.18.0.9,170,0.00,7.00,LAX > "$T/table"
+run full
+check "下载本轮测过，只补测上传" 'grep -q "补测当前 IP（2s）：上传 3.20 MB/s" "$T/out.log"'
+check "失败简报里有当前 IP 的整行" 'sed "s/<[^>]*>//g" "$T/tg.log" | grep -qE "🕒 56 ms · 丢包 0(\.00)? · ⬇ 6.40 · ⬆ 3.20 MB/s"'
+export MIN_SPEED=1 RANK_BY=latency CFST_ARGS="-tl 30 -dt 5"
+sleep 1; run full
+check "只看延迟时补测下载和上传" 'grep -q "补测当前 IP（2s）：下载 6.40 MB/s 上传 3.20 MB/s" "$T/out.log"'
+export RANK_BY=download CFST_ARGS="-tl 250 -dt 5"
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

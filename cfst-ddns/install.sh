@@ -6,20 +6,54 @@ cd "$(dirname "$0")"
 
 DIR=/opt/cfst-ddns
 GH_PROXY="${GH_PROXY:-}"   # GitHub 下载慢时可设为你的反代前缀，如 GH_PROXY=https://xxx/
-CFST_UID="${CFST_UID:-950}"  # 专用用户的固定 UID，填进 sing-box TUN 的 exclude_uid
+ENV=/etc/cfst-ddns.env
 
 command -v curl >/dev/null && command -v jq >/dev/null || apt-get install -y curl jq
 
-# 专用系统用户：已存在就沿用它的 UID；不存在就用 CFST_UID 创建
-if id cfst-ddns >/dev/null 2>&1; then
-  CFST_UID=$(id -u cfst-ddns)
-else
-  if getent passwd "$CFST_UID" >/dev/null || getent group "$CFST_UID" >/dev/null; then
-    echo "UID/GID $CFST_UID 已被占用，请换一个：CFST_UID=951 ./install.sh"; exit 1
+# ---------- 专用用户的固定 UID ----------
+# sing-box TUN 靠 exclude_uid 放行这个用户直连，所以 UID 必须固定、而且和 sing-box 配置一致。
+# 取值顺序：环境变量 CFST_UID > /etc/cfst-ddns.env 里的 CFST_UID= > 首次安装时询问（直接回车 = 950）> 950。
+# 定下来后写进 /etc/cfst-ddns.env；已有用户的 UID 不一样就改过来（update.sh 不会询问，按上面的顺序取）
+env_uid() { [[ -f "$ENV" ]] || return 0; sed -n 's/^CFST_UID=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$ENV" | tail -n1; }
+WANT="${CFST_UID:-$(env_uid)}"
+if [[ -z "$WANT" && ! -f "$ENV" && -t 0 ]]; then
+  read -r -p "测速专用用户 cfst-ddns 的 UID（要填进 sing-box TUN 的 exclude_uid）[950]: " WANT
+fi
+WANT="${WANT:-950}"
+[[ "$WANT" =~ ^[1-9][0-9]*$ ]] || { echo "CFST_UID 必须是正整数，当前是「$WANT」"; exit 1; }
+CFST_UID=$WANT
+owner_of() { getent passwd "$1" | cut -d: -f1; }
+gowner_of() { getent group "$1" | cut -d: -f1; }
+
+if ! id cfst-ddns >/dev/null 2>&1; then
+  if [[ -n "$(owner_of "$CFST_UID")" ]]; then
+    echo "UID $CFST_UID 已被 $(owner_of "$CFST_UID") 占用，请换一个：CFST_UID=951 ./install.sh"; exit 1
   fi
-  groupadd --system --gid "$CFST_UID" cfst-ddns
+  if getent group cfst-ddns >/dev/null; then groupmod -g "$CFST_UID" cfst-ddns 2>/dev/null || true
+  elif [[ -z "$(gowner_of "$CFST_UID")" ]]; then groupadd --system --gid "$CFST_UID" cfst-ddns
+  else groupadd --system cfst-ddns; fi
   useradd --system --uid "$CFST_UID" --gid cfst-ddns --no-create-home \
     --home-dir /var/lib/cfst-ddns --shell /usr/sbin/nologin cfst-ddns
+  echo "UID：已创建测速用户 cfst-ddns（UID ${CFST_UID}）"
+elif [[ "$(id -u cfst-ddns)" != "$CFST_UID" ]]; then
+  OLD_UID=$(id -u cfst-ddns)
+  if [[ -n "$(owner_of "$CFST_UID")" ]]; then
+    echo "⚠ UID：想把 cfst-ddns 的 UID 从 $OLD_UID 改成 $CFST_UID，但 $CFST_UID 已被 $(owner_of "$CFST_UID") 占用，保持 $OLD_UID。"
+    echo "  换一个没占用的：在 $ENV 里写 CFST_UID=<UID>，再运行一次"
+    CFST_UID=$OLD_UID
+  else
+    # 改 UID 前停掉正在用这个用户的服务（timer 后面会照常重启）
+    systemctl stop cfst-ddns.timer cfst-ddns-bot.service 'cfst-ddns@*' 2>/dev/null || true
+    pkill -u cfst-ddns 2>/dev/null || true; sleep 1
+    usermod -u "$CFST_UID" cfst-ddns
+    if [[ "$(getent group cfst-ddns | cut -d: -f3)" != "$CFST_UID" && -z "$(gowner_of "$CFST_UID")" ]]; then
+      groupmod -g "$CFST_UID" cfst-ddns
+    fi
+    [[ -d /var/lib/cfst-ddns ]] && chown -R cfst-ddns:cfst-ddns /var/lib/cfst-ddns
+    echo "UID：cfst-ddns 的 UID 已从 $OLD_UID 改成 $CFST_UID（状态目录的属主已一起改）"
+  fi
+else
+  echo "UID：测速用户 cfst-ddns 的 UID 是 $CFST_UID"
 fi
 
 case "$(uname -m)" in
@@ -54,16 +88,58 @@ systemctl is-enabled --quiet cfst-ddns.timer 2>/dev/null && TIMER_WAS_ON=1
 systemctl is-enabled --quiet cfst-ddns-bot.service 2>/dev/null && BOT_WAS_ON=1
 install -m 644 'cfst-ddns@.service' cfst-ddns.timer cfst-ddns-bot.service /etc/systemd/system/
 ENV_KEPT=""
-if [[ -f /etc/cfst-ddns.env ]]; then ENV_KEPT=1
-else install -m 600 cfst-ddns.env.example /etc/cfst-ddns.env; fi
+if [[ -f "$ENV" ]]; then ENV_KEPT=1
+else install -m 600 cfst-ddns.env.example "$ENV"; fi
+# 把定下来的 UID 记进 env（下次更新照这个来；改 UID 就改这一行再运行 update.sh）
+if grep -q '^CFST_UID=' "$ENV"; then sed -i "s/^CFST_UID=.*/CFST_UID=$CFST_UID/" "$ENV"
+else printf '\n# 测速专用用户 cfst-ddns 的固定 UID（install.sh / update.sh 按它创建或修改用户；sing-box TUN 的 exclude_uid 要包含它）\nCFST_UID=%s\n' "$CFST_UID" >> "$ENV"; fi
+
+# ---------- 检查 sing-box TUN 有没有放行这个 UID（只检查、不改 sing-box 配置）----------
+# 没放行时，测速流量会被 TUN 接管：延迟全是 1ms 左右、IP 都是代理出口的，测出来的全是假的
+singbox_configs() {
+  local argv a prev="" out=()
+  argv=$(systemctl show -p ExecStart --value sing-box 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n1)
+  for a in $argv; do
+    case "$prev" in
+      -c|--config) out+=("$a") ;;
+      -C|--config-directory) out+=("$a"/*.json) ;;
+    esac
+    prev=$a
+  done
+  (( ${#out[@]} )) || out=(/etc/sing-box/config.json)
+  for a in "${out[@]}"; do [[ -f "$a" ]] && echo "$a"; done
+  return 0
+}
+SB_STATUS=""
+if command -v sing-box >/dev/null 2>&1 || systemctl cat sing-box >/dev/null 2>&1; then
+  mapfile -t SB_FILES < <(singbox_configs)
+  if (( ${#SB_FILES[@]} == 0 )); then SB_STATUS=unknown
+  elif ! jq -s . "${SB_FILES[@]}" >/dev/null 2>&1; then SB_STATUS=unknown
+  else
+    SB_STATUS=$(jq -rs --argjson u "$CFST_UID" '
+      [.[] | .. | objects | select(.type? == "tun")] as $t
+      | if ($t | length) == 0 then "notun"
+        elif all($t[]; ((.exclude_uid // []) | index($u)) != null
+              or any((.exclude_uid_range // [])[]; (split(":") | map(tonumber)) as [$a, $b] | $u >= $a and $u <= $b))
+        then "ok" else "missing" end' "${SB_FILES[@]}" 2>/dev/null) || SB_STATUS=unknown
+  fi
+  case "$SB_STATUS" in
+    ok) echo "UID：sing-box TUN 的 exclude_uid 已包含 $CFST_UID" ;;
+    missing)
+      echo "⚠ exclude_uid：sing-box TUN 没有放行 UID $CFST_UID（${SB_FILES[*]}），测速会被代理接管、结果全是假的。"
+      echo "  在 tun inbound 的 exclude_uid 里加上 $CFST_UID，例如 \"exclude_uid\": [65534, $CFST_UID]，然后 systemctl restart sing-box"
+      echo "  （本脚本不改 sing-box 配置；重启 sing-box 会让经它代理的连接断一下）" ;;
+    unknown) echo "⚠ exclude_uid：没能读懂 sing-box 配置，请手动确认 tun inbound 的 exclude_uid 包含 $CFST_UID" ;;
+  esac
+fi
 systemctl daemon-reload
 if [[ -n "$TIMER_WAS_ON" ]]; then systemctl restart cfst-ddns.timer; echo "已重启 cfst-ddns.timer（新的调度方式已生效）"; fi
 if [[ -n "$BOT_WAS_ON" ]]; then systemctl restart cfst-ddns-bot.service; echo "已重启 cfst-ddns-bot（Telegram 命令）"; fi
 
 cat <<EOF
 
-安装完成，测速用户 cfst-ddns 的 UID 是 ${CFST_UID}。接下来：
-  1. sing-box 的 tun inbound 里加上  "exclude_uid": [${CFST_UID}]  然后重启 sing-box
+安装完成，测速用户 cfst-ddns 的 UID 是 ${CFST_UID}（记在 $ENV 的 CFST_UID）。接下来：
+  1. sing-box 的 tun inbound 里加上  "exclude_uid": [${CFST_UID}]  然后重启 sing-box$([[ "$SB_STATUS" == ok ]] && echo "（已加好）")
   2. 编辑配置        nano /etc/cfst-ddns.env
   3. 手动全量跑一次  systemctl start cfst-ddns@full   （立即返回，测速在后台进行）
                      其他模式：cfst-ddns@check 巡检 / cfst-ddns@pool 复测榜单
