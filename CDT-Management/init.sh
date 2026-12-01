@@ -166,7 +166,7 @@ configure() {
     ask_secret tg_token "Bot Token" "$def_token"
     ask        tg_chat  "Chat ID（多个用逗号分隔）" "$def_chat"
 
-    (umask 077; cat > "$ENV_FILE" <<EOF
+    (umask 077; cat > "$TMP/new.env" <<EOF
 # 由 init.sh 生成于 $(date '+%F %T')。说明见 $APP_DIR/cdt-guard.env.example
 ALI_AK=$ak
 ALI_SK=$sk
@@ -192,8 +192,20 @@ TG_CHAT_ID=$tg_chat
 STATE_DIR=$STATE_DIR
 EOF
     )
+    # 这里没问到的设置（SONDE_*、KOMARI_*、KEEPALIVE_GRACE_MIN……）原样保留，不然 reconfigure 会把它们悄悄删掉
+    local line kept=()
+    if [[ -f "$ENV_FILE" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)= ]] || continue
+            grep -qE "^${BASH_REMATCH[1]}=" "$TMP/new.env" && continue
+            [[ ${#kept[@]} -eq 0 ]] && printf '\n# 以下是原有设置，原样保留\n' >> "$TMP/new.env"
+            printf '%s\n' "$line" >> "$TMP/new.env"
+            kept+=("${BASH_REMATCH[1]}")
+        done < "$ENV_FILE"
+    fi
+    cat "$TMP/new.env" > "$ENV_FILE"
     chmod 600 "$ENV_FILE"
-    info "配置已写入 $ENV_FILE（权限 600）"
+    info "配置已写入 $ENV_FILE（权限 600）${kept[*]:+；原样保留：${kept[*]}}"
     configure_komari
 }
 

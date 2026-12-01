@@ -188,7 +188,7 @@ Komari 数的是网卡上行，包括少量不收费的内网流量，所以通�
 
 ```bash
 bash init.sh status         # 定时器状态 + 最近日志 + 当前用量
-bash init.sh reconfigure    # 重新填写配置
+bash init.sh reconfigure    # 重新填写配置（没问到的设置，比如 SONDE_*、KOMARI_*，原样保留）
 bash init.sh uninstall      # 卸载（sg 模式会先删掉安全组里的规则；配置和状态保留，会打印彻底删除的命令）
 
 # 程序本身
