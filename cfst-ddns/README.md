@@ -150,11 +150,14 @@ Settings live in `/etc/cfst-ddns.env`. The full commented list is [`cfst-ddns.en
 | `PROBE_SECONDS` | ❌ | `2` | Seconds to probe directions of the current IP not measured this round; 0 = show the last value |
 | `LAT_SANE` | ❌ | `2` | Median latency (ms) below which tests are treated as intercepted by a local proxy |
 | `LATENCY_SPLIT` / `PICK_PER_GROUP` | ❌ | `0` / `5` | Latency split (ms) and shortlist size per group |
-| `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | Floor (MB/s), switch margin (%), health ratio (%) |
+| `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | Target speed (MB/s), switch margin (%), health ratio (%) |
+| `FLOOR_LOSS` / `DEGRADED_SWITCH_MAX` | ❌ | `0.5` / `3` | When no IP meets the targets: drop IPs above this loss rate; at most this many switches per 6 h |
 | `SPEED_TOLERANCE` | ❌ | `0` | Within this % of the fastest, prefer lower loss, then lower latency |
 | `FULL_MIN_GAP` | ❌ | `120` | Minutes between full scans after a failed one or a failed shortlist |
 | `POOL_AT` | ❌ | — | Daily time(s) to re-test the shortlist regardless of health, e.g. `"20:00 22:00"` |
 | `RETEST_PINGS` | ❌ | `0` | Latency probes per IP in checks, re-tests and full-scan candidates (`cfst -t`); 0 = cfst default 4 |
+| `RETEST_ROUNDS` / `RETEST_GAP` | ❌ | `3` / `15` | Split `RETEST_PINGS` into rounds, seconds apart (long bursts get rate-limited into fake loss) |
+| `SPEED_RECHECK` | ❌ | `3` | Top N and the current IP get a second speed test, best kept, when below `MIN_SPEED × (1 + SWITCH_MARGIN%)` (`mixed`: weaker direction); 0 = off |
 | `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | Loss rate that fails a check; loss gap that wins a switch when `RANK_BY=latency` or `mixed` |
 | `TRACK_DAYS` / `PROVEN_KEEP` | ❌ | `7` / `5` | Days of same-period results used for ranking; best peak IPs always re-tested |
 | `MANUAL_HOLD` | ❌ | `240` | Minutes a Telegram-chosen IP is kept |
@@ -217,6 +220,8 @@ flowchart LR
 - **Routes change over days, congestion over hours** → full latency scans once a day; frequent runs only re-check the current IP.
 - **Latency limits are applied by the script, not cfst** → logs say whether an IP was unreachable or just over the limit.
 - **Runs never overlap** → a `flock` makes a new round skip while one is running; each run is capped at 30 minutes.
+- **Peak congestion is not a failure** → `-tl` / `-tlr` / `MIN_SPEED` are targets. When nothing meets them, the run compares against the current IP instead: only IPs above `FLOOR_LOSS` loss, unreachable or at 0 speed are dropped, and the leader must still beat the current IP by `SWITCH_MARGIN` (`LOSS_MARGIN` for loss). At most `DEGRADED_SWITCH_MAX` such switches per 6 h unless the current IP stopped working. Telegram hears about it on entry, on each switch and on recovery only.
+- **One short sample is noise** → `RETEST_PINGS` runs in `RETEST_ROUNDS` spaced rounds; speeds near the target are measured twice (`SPEED_RECHECK`), and a check re-measures before calling the current IP worse.
 - **A failed full scan waits before retrying** → at most one full scan per `FULL_MIN_GAP`, so a broken direct route does not turn into thousands of probes every 5 minutes. The same failure goes to Telegram once per 2 hours.
 - **Re-testing never shrinks the shortlist** → IPs that are unreachable for one round stay until the next full scan.
 - **One measurement is noise** → every tested IP is logged to `track.csv`; ranking uses the median latency / speed and mean loss of the last `TRACK_DAYS` days in the same period (peak or off-peak), and the `PROVEN_KEEP` best peak IPs join every re-test. An IP that is unreachable now is never picked for its history.

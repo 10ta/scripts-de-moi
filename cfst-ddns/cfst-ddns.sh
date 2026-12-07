@@ -18,7 +18,7 @@
 #   API 请求   api.cloudflare.com、api.telegram.org（需要解析域名）→ 可经 API_PROXY 走代理
 set -euo pipefail
 
-VERSION="2026.11.30"
+VERSION="2026.12.07"
 SELF=$(readlink -f "$0")
 MODE_ARG="${1:-auto}"                    # 模式，可带实例：full / full:cft-down
 MODE=${MODE_ARG%%:*}
@@ -35,7 +35,8 @@ TARGET_KEYS="CDN LABEL RECORD_NAME ZONE_ID TTL IPFILE IPLIST_URL IPLIST_JQ IP_EX
   MIN_SPEED SPEED_TOLERANCE LATENCY_SPLIT PICK_PER_GROUP UPLOAD_URL UP_SECONDS FULL_AT PEAK_HOURS PEAK_EVERY
   OFFPEAK_EVERY HEALTH_RATIO SWITCH_MARGIN FULL_MIN_GAP TG_NOTIFY TG_NOTIFY_CHECK
   SEEDS_DNS SEEDS_URL SEED_PICK_PER_GROUP SEED_DOH SEED_ALLOW_OUTSIDE
-  RETEST_PINGS HEALTH_LOSS LOSS_MARGIN POOL_AT TRACK_DAYS PROVEN_KEEP MANUAL_HOLD MIX_DT"
+  RETEST_PINGS HEALTH_LOSS LOSS_MARGIN POOL_AT TRACK_DAYS PROVEN_KEEP MANUAL_HOLD MIX_DT
+  RETEST_ROUNDS RETEST_GAP SPEED_RECHECK FLOOR_LOSS DEGRADED_SWITCH_MAX"
 OWN_KEYS="LABEL RECORD_NAME IPFILE IPLIST_URL IPLIST_JQ IP_EXCLUDE IP_SAMPLE CFST_ARGS UPLOAD_URL SEEDS_DNS SEEDS_URL RANK_BY"   # CDN 不是 cloudflare 的实例不继承全局
 target_prefix() { tr 'a-z-' 'A-Z_' <<<"$1" | tr -cd 'A-Z0-9_'; }
 internal_name() {
@@ -314,6 +315,12 @@ LOSS_MARGIN="${LOSS_MARGIN:-0.05}"       # 只看延迟时：第一名丢包率�
 TRACK_DAYS="${TRACK_DAYS:-7}"            # 排名用近几天同一时段（晚高峰 / 非高峰）的测量：延迟、速度取中位数，丢包取平均；0 = 只看本轮
 PROVEN_KEEP="${PROVEN_KEEP:-5}"          # 晚高峰历史表现最好的几个 IP，每次复测 / 全量都进候选，不会因为一次没挤进前几名就丢掉
 MANUAL_HOLD="${MANUAL_HOLD:-240}"        # 分钟；Telegram 手动切换后保留这么久（当前 IP 还能用就不自动换走）
+RETEST_ROUNDS="${RETEST_ROUNDS:-3}"      # RETEST_PINGS 分几轮测（每轮之间隔 RETEST_GAP 秒），连续握手太多次会被限速、测出假丢包
+RETEST_GAP="${RETEST_GAP:-15}"           # 秒
+SPEED_RECHECK="${SPEED_RECHECK:-3}"      # 前几名和当前 IP 里测速结果在门槛附近的再测一次、取较好的；0 = 不复测
+# 高峰降级：没有 IP 达到 -tl / -tlr / MIN_SPEED 时不算失败，改成和当前 IP 比，好出切换门槛才换
+FLOOR_LOSS="${FLOOR_LOSS:-0.5}"          # 降级时的硬底线：丢包率超过它的 IP 一律不要（连不上、速度为 0 的本来就不要）
+DEGRADED_SWITCH_MAX="${DEGRADED_SWITCH_MAX:-3}"   # 降级时 6 小时内最多因此切换几次（当前 IP 已经不能用时不受限）
 # 其他
 PROGRESS_EVERY="${PROGRESS_EVERY:-15}"   # 测速期间每隔多少秒往日志打一次进度
 API_PROXY="${API_PROXY:-}"               # API 请求用的代理，如 socks5h://127.0.0.1:2080；留空则直连
@@ -350,6 +357,7 @@ KIND=""; REASON=""; WHY=""; PATH_DESC=""; IP=""; OLD_IP=""; LAT=""; LOSS=""; SPE
 PID=""; t=0; ERR_AT=""; QUICK=""; SCAN_NOTE=""; LAT_RELAXED=""; UP_OK=0; UP_ERR=""; NOGOOD=""; NEXT=""; FASTEST=""; PING_T=""; HOLD=""
 RUN_START=$(date +%s); PROBE_DL=""; PROBE_UL=""; PROBE_TS=""
 CUR_IP=""; CUR_COLO=""; CUR_LAT=""; CUR_LOSS=""; CUR_DL=""; CUR_UL=""; CUR_LAT_TS=""; CUR_DL_TS=""; CUR_UL_TS=""
+DEGRADED=""; DEG_REPEAT=""; RECOVERED=""; RECHECK_BELOW=""
 
 # ---------- 状态文件：上次全量/巡检时间、当前 IP 的基准速度 ----------
 STATE="$WORK/state"
@@ -534,14 +542,20 @@ notify() {
   elif [[ -f "$STATE" ]] && [[ -n "$(state_get FAIL_KEY)" ]]; then
     state_set "FAIL_KEY=" "FAIL_AT=0"
   fi
-  [[ "$KIND" == healthy && "$TG_NOTIFY_CHECK" != on ]] && return 0
-  [[ "$TG_NOTIFY" == change && ( "$KIND" == unchanged || "$KIND" == healthy ) ]] && return 0
+  if [[ -z "$RECOVERED" ]]; then                        # 刚恢复达标的那一轮总是发
+    if [[ -n "$DEG_REPEAT" && "$KIND" == unchanged ]]; then
+      echo "降级中、结果没变，进入降级时已经通知过，这次不发 Telegram"; return 0
+    fi
+    [[ "$KIND" == healthy && "$TG_NOTIFY_CHECK" != on ]] && return 0
+    [[ "$TG_NOTIFY" == change && "$KIND" == healthy ]] && return 0
+    [[ "$TG_NOTIFY" == change && "$KIND" == unchanged && -z "$DEGRADED" ]] && return 0
+  fi
 
   local l msg box stat top det resp cmp brief
   l=$(h "$TARGET_LABEL")
   case "$KIND" in
-    updated)   msg="🔄 <b>${l} · 优选 IP 已更新</b>" ;;
-    unchanged) msg="☑️ <b>${l} · 优选 IP 无变化</b>" ;;
+    updated)   msg="🔄 <b>${l} · 优选 IP 已更新</b>"; [[ -n "$DEGRADED" ]] && msg="🔄 <b>${l} · 高峰降级，换到更好的 IP</b>" ;;
+    unchanged) msg="☑️ <b>${l} · 优选 IP 无变化</b>"; [[ -n "$DEGRADED" ]] && msg="🟠 <b>${l} · 高峰普遍变差，保持当前 IP</b>" ;;
     healthy)   msg="🩺 <b>${l} · 巡检正常</b>" ;;
     *)         msg="❌ <b>${l} · 更新失败</b>" ;;
   esac
@@ -571,6 +585,8 @@ notify() {
   fi
   msg+=$'\n'"<blockquote>${box}</blockquote>"
   [[ -n "$WHY" && "$KIND" != failed ]] && msg+=$'\n'"💡 $(h "$WHY")"
+  [[ -n "$RECOVERED" ]] && msg+=$'\n'"✅ 已恢复：重新有 IP 达标（降级持续 ${RECOVERED} 分钟）"
+  [[ -n "$DEGRADED" && -z "$DEG_REPEAT" ]] && msg+=$'\n'"🔕 降级期间结果没变就不再发，切换或恢复时再通知"
   if [[ -n "$COMPARE" && -n "$IP" && "$KIND" != healthy && "$KIND" != failed ]]; then
     cmp=$(sed 's/（[^）]*）//g' <<<"$COMPARE")             # 去掉种子来源（域名）
     msg+=$'\n'"🆚 $(h "$cmp")"
@@ -678,13 +694,13 @@ sonde_report() {
     --arg src "$(src_name "$SRC")" --arg why "$(scrub "$WHY")" --arg reason "$(scrub "$REASON")" \
     --arg compare "$cmp" --arg ver "$VERSION" \
     --arg host "$(cat /proc/sys/kernel/hostname)" --argjson t "${t:-0}" --arg peak "$(is_peak && echo 1)" \
-    --arg scan "$scan" --arg params "$params" --argjson top_ts "$top_ts" --arg mode "$MODE" --argjson current "$current" \
+    --arg scan "$scan" --arg params "$params" --argjson top_ts "$top_ts" --arg mode "$MODE" --argjson current "$current" --arg deg "$DEGRADED" \
     '{source: $source, ts: now | floor, interval: $iv, series: $series,
       data: {label: $label, kind: $kind, path: $path, colo: $colo, old_colo: $old, metric: $metric, rank_by: $rank,
              speed: ($speed | tonumber? // null), lat: ($lat | tonumber? // null), loss: ($loss | tonumber? // null),
              group: $group, src: $src, why: $why, reason: $reason, compare: $compare, top: $top,
              version: $ver, host: $host, elapsed: $t, peak: ($peak == "1"),
-             scan: $scan, params: $params, top_ts: $top_ts, mode: $mode, current: $current}}') || { echo "警告: Sonde 上报数据生成失败" >&2; return 0; }
+             scan: $scan, params: $params, top_ts: $top_ts, mode: $mode, current: $current, degraded: ($deg == "1")}}') || { echo "警告: Sonde 上报数据生成失败" >&2; return 0; }
   if printf 'header = "Authorization: Bearer %s"\n' "$SONDE_TOKEN" \
        | curl "${CURL_BASE[@]}" --retry 0 -m 8 -K - -o /dev/null -w '%{http_code}' -X POST "$SONDE_URL/ingest" \
            -H 'Content-Type: application/json' --data-binary "$body" 2>/dev/null | grep -q '^200$'; then
@@ -826,12 +842,38 @@ ip_lat_desc() {
   echo "延迟 ${lat}ms · 丢包率 ${loss}"
 }
 
+# ping_rounds 输出文件 IP列表 次数 —— 每个 IP 测这么多次延迟，分 RETEST_ROUNDS 轮、轮间隔 RETEST_GAP 秒，合并成一份 cfst 格式的结果。
+# 连续握手几十次容易被对端限速，测出来的丢包是假的；分几轮测，丢包才是线路本身的
+ping_rounds() {
+  local out=$1 list=$2 total=$3 rounds=$RETEST_ROUNDS i per left
+  (( rounds < 1 )) && rounds=1; (( rounds > total )) && rounds=$total
+  if (( rounds <= 1 )); then
+    run_cfst "$out" "${LAT_ARGS[@]}" -t "$total" -f "$list" -dd; [[ -s "$out" ]] || : > "$out"; return 0
+  fi
+  : > ping.rounds; left=$total
+  for ((i = 1; i <= rounds; i++)); do
+    per=$(( left / (rounds - i + 1) )); left=$((left - per))
+    if (( i > 1 )); then sleep "$RETEST_GAP"; fi
+    run_cfst ping.round.csv "${LAT_ARGS[@]}" -t "$per" -f "$list" -dd
+    [[ -s ping.round.csv ]] || : > ping.round.csv
+    # 这一轮没出现的 IP = 全部握手失败：发了 per 次、收到 0 次
+    awk -F, -v OFS=, -v per="$per" 'FILENAME == ARGV[1] { if (FNR > 1) { s[$1] = $2; r[$1] = $3; l[$1] = $5 }; next }
+      NF { ip = $1; sub(/\r$/, "", ip); if (ip in s) print ip, s[ip], r[ip], r[ip] * l[ip]; else print ip, per, 0, 0 }' ping.round.csv "$list" >> ping.rounds
+  done
+  awk -F, -v OFS=, '{ if (!($1 in s)) o[++n] = $1; s[$1] += $2; r[$1] += $3; ls[$1] += $4 }
+    END { for (i = 1; i <= n; i++) { ip = o[i]; if (r[ip] > 0) printf "%s,%d,%d,%.2f,%.2f,0.00,N/A\n", ip, s[ip], r[ip], 1 - r[ip] / s[ip], ls[ip] / r[ip] } }' ping.rounds \
+    | sort -t, -k4,4g -k5,5g > ping.merged
+  if [[ -s ping.merged ]]; then { echo 'IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码'; cat ping.merged; } > "$out"; else : > "$out"; fi
+  echo "  分 ${rounds} 轮测完，每轮间隔 ${RETEST_GAP}s"
+  rm -f ping.rounds ping.round.csv ping.merged
+}
+
 # ping_list 文件 [relax] —— 测这些 IP 的延迟。cfst 不带 -tl/-tll/-tlr 跑，拿到全部能连通的 IP（latency.all.csv），
 # 再由脚本按限制条件筛到 latency.csv：这样能说清楚每个 IP 是连不上还是超出限制。
-# 带 relax 时（全量扫描），一个都不满足就放宽：用全部能连通的 IP 继续，免得整轮白跑。
+# 带 relax 时（复测、全量），一个都不满足就降级：只去掉丢包超过 FLOOR_LOSS 的，剩下的和当前 IP 比（见 select_and_update）
 ping_list() {
-  local extra=(); [[ -n "$PING_T" ]] && extra=(-t "$PING_T")
-  run_cfst latency.all.csv "${LAT_ARGS[@]}" "${extra[@]}" -f "$1" -dd
+  if [[ -n "$PING_T" ]]; then ping_rounds latency.all.csv "$1" "$PING_T"
+  else run_cfst latency.all.csv "${LAT_ARGS[@]}" -f "$1" -dd; fi
   [[ -s latency.all.csv ]] || : > latency.all.csv            # 一个都连不上时 cfst 不写文件
   lat_filter "$(awk 'NF' "$1" | wc -l)" "${2:-}"
 }
@@ -866,9 +908,16 @@ lat_filter() {
     SCAN_NOTE+="；种子 ${sn} 个，可连通 ${sr}，满足 ${sp}"
   fi
   if (( pass == 0 && reach > 0 )) && [[ "${2:-}" == relax ]]; then
-    cp latency.all.csv latency.csv; LAT_RELAXED=1
-    echo "  没有 IP 满足限制条件，本轮放宽：用全部 ${reach} 个可连通的 IP 继续（按丢包、延迟排序）"
-    SCAN_NOTE+="；无 IP 满足限制，已放宽"
+    awk -F, -v f="$FLOOR_LOSS" 'NR == 1 || $4 + 0 <= f + 0' latency.all.csv > latency.csv
+    pass=$(rows latency.csv)
+    if (( pass > 0 )); then
+      LAT_RELAXED=1
+      echo "  没有 IP 满足限制条件，本轮降级：用丢包 ≤${FLOOR_LOSS} 的 ${pass} 个 IP 继续，和当前 IP 比"
+      SCAN_NOTE+="；无 IP 满足限制，降级到丢包 ≤${FLOOR_LOSS}"
+    else
+      : > latency.csv
+      echo "  没有 IP 满足限制条件，丢包也都超过 FLOOR_LOSS=${FLOOR_LOSS}"
+    fi
   fi
 }
 
@@ -1073,8 +1122,7 @@ reping_candidates() {
   (( RETEST_PINGS > 0 )) && [[ -s candidates.csv ]] || return 0
   cut -d, -f1 candidates.csv > reping.txt
   echo "候选延迟复测: $(wc -l < reping.txt) 个 IP，每个 ${RETEST_PINGS} 次"
-  run_cfst reping.csv "${LAT_ARGS[@]}" -t "$RETEST_PINGS" -f reping.txt -dd
-  [[ -s reping.csv ]] || : > reping.csv
+  ping_rounds reping.csv reping.txt "$RETEST_PINGS"
   awk -F, -v OFS=, -v n="$RETEST_PINGS" '
     FILENAME == ARGV[1] { if (FNR > 1) { s[$1] = $2; r[$1] = $3; lo[$1] = $4; la[$1] = $5 }; next }
     { if ($1 in s) { $2 = s[$1]; $3 = r[$1]; $4 = lo[$1]; $5 = la[$1] } else { $2 = n; $3 = 0; $4 = "1.00" }; print }' \
@@ -1140,7 +1188,6 @@ upload_pass() {
   rm -f upload.bin curl.err
 }
 
-# 对 candidates.csv 测速（或只按延迟），结果写到 result.csv，并排好序
 # download_pass 输出 候选文件 [秒数] —— cfst 下载测速（候选已按限制条件筛过，这里不让 cfst 再筛一遍）
 download_pass() {
   local out=$1 n args=() i
@@ -1157,16 +1204,17 @@ download_pass() {
 }
 
 # mixed：下载、上传各测一遍，result.csv 第 6 列下载、第 9 列上传。候选的延迟、丢包以 candidates.csv 为准
-mixed_pass() {
-  download_pass mix.dl.csv candidates.csv "$MIX_DT"
-  upload_pass mix.ul.csv
+mixed_pass() {   # mixed_pass [候选文件] [输出]
+  local cands=${1:-candidates.csv} out=${2:-result.csv}
+  download_pass mix.dl.csv "$cands" "$MIX_DT"
+  upload_pass mix.ul.csv "$cands"
   awk -F, -v OFS=, '
     FILENAME == ARGV[1] { if (FNR > 1) { d[$1] = sprintf("%.2f", $6); c[$1] = $7 }; next }
     FILENAME == ARGV[2] { if (FNR > 1) u[$1] = sprintf("%.2f", $6); next }
     FNR == 1 { print "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,样本数,上传速度(MB/s),短板分"; next }
     { cc = ($1 in c) ? c[$1] : "N/A"; sub(/\r$/, "", cc)
       print $1, $2, $3, $4, $5, (($1 in d) ? d[$1] : 0), cc, "", (($1 in u) ? u[$1] : 0), "" }' \
-    mix.dl.csv mix.ul.csv <(echo header; cat candidates.csv) > result.csv
+    mix.dl.csv mix.ul.csv <(echo header; cat "$cands") > "$out"
   rm -f mix.dl.csv mix.ul.csv
 }
 
@@ -1178,13 +1226,48 @@ mix_score() {
     result.csv result.csv > result.tmp && mv result.tmp result.csv
 }
 
-speed_test() {
+# speed_raw 候选文件 输出 —— 测速（不排序、不平滑），格式和 result.csv 一样
+speed_raw() {
   case "$RANK_BY" in
-    latency) { head -n1 latency.csv; cat candidates.csv; } > result.csv ;;
-    upload)  upload_pass ;;
-    download) download_pass result.csv candidates.csv ;;
-    mixed)   mixed_pass ;;
+    upload)   upload_pass "$2" "$1" ;;
+    download) download_pass "$2" "$1" ;;
+    mixed)    mixed_pass "$1" "$2" ;;
   esac
+}
+
+# 测速只测几秒，高峰时一次抖动就可能把好 IP 刷下去。速度前 SPEED_RECHECK 名和当前 IP 里，
+# 低于 RECHECK_BELOW（默认 MIN_SPEED × (1 + SWITCH_MARGIN%)，即门槛附近）的再测一次，取较好的那次。
+# mixed 按上下行里较小的那个（短板）判断，复测后两个方向各取较好的
+speed_recheck() {
+  (( SPEED_RECHECK > 0 )) && [[ -n "$METRIC" && $(rows result.csv) -ge 1 ]] || return 0
+  local below ok=$UP_OK err=$UP_ERR n mx=""
+  [[ "$RANK_BY" == mixed ]] && mx=1
+  below=${RECHECK_BELOW:-$(awk -v f="$MIN_SPEED" -v m="$SWITCH_MARGIN" 'BEGIN { printf "%.2f", f * (1 + m / 100) }')}
+  awk -v b="$below" 'BEGIN { exit !(b + 0 > 0) }' || return 0
+  tail -n +2 result.csv | awk -F, -v OFS=, -v mx="$mx" '{ d = $6; sub(/\r$/, "", d); u = $9; sub(/\r$/, "", u)
+      v = (mx && u + 0 < d + 0) ? u + 0 : d + 0; print v, $0 }' | sort -t, -k1,1gr -s \
+    | awk -F, -v k="$SPEED_RECHECK" -v cur="$OLD_IP" -v b="$below" '(NR <= k || $2 == cur) && $1 + 0 < b + 0' \
+    | cut -d, -f2-8 > recheck.csv
+  n=$(wc -l < recheck.csv)
+  if (( n == 0 )); then rm -f recheck.csv; return 0; fi
+  echo "速度复测: ${n} 个 IP 的结果低于 ${below} MB/s（门槛附近），再测一次取较好的"
+  speed_raw recheck.csv recheck.out.csv
+  awk -F, -v OFS=, -v mx="$mx" '
+    FILENAME == ARGV[1] { if (FNR > 1) { v = $6; sub(/\r$/, "", v); r[$1] = v + 0; w = $9; sub(/\r$/, "", w); q[$1] = w + 0 }; next }
+    FNR == 1 { print; next }
+    { sp = $6; sub(/\r$/, "", sp); up = $9; sub(/\r$/, "", up)
+      if (($1 in r) && r[$1] > sp + 0) { printf "  %s：%s%s → %.2f MB/s\n", $1, (mx ? "下载 " : ""), sp, r[$1] > "/dev/stderr"; $6 = sprintf("%.2f", r[$1]) }
+      if (mx && ($1 in q) && q[$1] > up + 0) { printf "  %s：上传 %s → %.2f MB/s\n", $1, up, q[$1] > "/dev/stderr"; $9 = sprintf("%.2f", q[$1]) }
+      print }' recheck.out.csv result.csv 2> recheck.log > result.tmp && mv result.tmp result.csv
+  if [[ -s recheck.log ]]; then cat recheck.log; else echo "  复测没有更好的结果，保持第一次的"; fi
+  [[ "$RANK_BY" == upload || -n "$mx" ]] && { UP_OK=$((ok + UP_OK)); UP_ERR=${err:-$UP_ERR}; }
+  rm -f recheck.csv recheck.out.csv recheck.log
+}
+
+# 对 candidates.csv 测速（或只按延迟），结果写到 result.csv，并排好序
+speed_test() {
+  if [[ "$RANK_BY" == latency ]]; then { head -n1 latency.csv; cat candidates.csv; } > result.csv
+  else speed_raw candidates.csv result.csv; speed_recheck; fi
   fill_colo
   [[ $(rows result.csv) -ge 1 ]] || return 0
   track_add
@@ -1377,6 +1460,24 @@ save_top() {
   rm -f top.tmp
 }
 
+# ---------- 高峰降级状态 ----------
+# DEGRADED_AT（state）= 进入降级的时间，0 = 没在降级。降级期间结果不变时不发 Telegram，只在进入、切换和恢复时发
+full_gap_ok() { local last; last=$(state_get LAST_FULL); (( $(date +%s) - ${last:-0} >= FULL_MIN_GAP * 60 )); }
+degraded_switches() {   # 6 小时内降级切换的次数；带 list 参数时输出这些时间（写回 state 用）
+  local cut=$(( $(date +%s) - 21600 )) x out=()
+  for x in $(state_get DEG_SWITCHES); do (( x >= cut )) && out+=("$x"); done
+  if [[ "${1:-}" == list ]]; then echo "${out[*]}"; else echo "${#out[@]}"; fi
+}
+degraded_mark() {       # 按本轮的 DEGRADED 更新状态，判断是刚进入降级还是刚恢复
+  local since; since=$(state_get DEGRADED_AT); since=${since:-0}
+  if [[ -n "$DEGRADED" ]]; then
+    if (( since > 0 )); then DEG_REPEAT=1; else state_set "DEGRADED_AT=$(date +%s)"; fi
+  elif (( since > 0 )); then
+    RECOVERED=$(( ($(date +%s) - since) / 60 )); state_set "DEGRADED_AT=0" "DEG_SWITCHES="
+    echo "已恢复：重新有 IP 达标（降级持续 ${RECOVERED} 分钟）"
+  fi
+}
+
 # ---------- 选 IP 并更新 DNS（pool / full 共用） ----------
 select_and_update() {
   local c k cip cs cl closs ks kl kloss best action hold_until
@@ -1435,7 +1536,7 @@ select_and_update() {
       exit
     }
     if (ks+0 <= 0)           { print "switch 当前 IP 测速失败"; exit }
-    if (ks+0 < floor+0)      { printf "switch 当前 IP 只有 %s MB/s，低于底线 %s\n", ks, floor; exit }
+    if (ks+0 < floor+0 && cs+0 >= floor+0) { printf "switch 当前 IP 只有 %s MB/s，低于底线 %s\n", ks, floor; exit }
     if (cs+0 >= ks * (1 + m/100)) { printf "switch 速度 %s → %s MB/s，快了 %.0f%%\n", ks, cs, (cs/ks - 1) * 100; exit }
     if (tol+0 > 0 && ks+0 >= best * (1 - tol/100) && cl+0 <= kl * (1 - m/100)) {
       printf "switch 速度相当（%s vs %s MB/s），延迟 %s → %s ms\n", ks, cs, kl, cl; exit }
@@ -1445,6 +1546,26 @@ select_and_update() {
   fi
 
   if [[ "$action" == keep ]]; then load_row "${k:-$c}"; else load_row "$c"; fi
+  # 高峰降级：没有 IP 达到延迟限制（ping_list 已降级）或选中的也低于 MIN_SPEED。不算失败：上面已经按「比当前好出门槛才换」决定了，
+  # 这里只限制降级时的切换次数，免得在一堆差不多差的 IP 之间来回跳
+  DEGRADED=""
+  if [[ -z "$HOLD" ]]; then
+    if [[ -n "$LAT_RELAXED" ]] || { [[ -n "$METRIC" ]] && awk -v s="$SPEED" -v m="$MIN_SPEED" 'BEGIN{exit !(s+0 > 0 && s+0 < m+0)}'; }; then
+      DEGRADED=1
+    fi
+  fi
+  if [[ -n "$DEGRADED" && "$MODE" == pool ]] && full_gap_ok; then
+    NOGOOD=1; return                                    # 先补一次全量扫描，也许能找到达标的
+  fi
+  if [[ -n "$DEGRADED" && "$action" == switch && -n "$k" ]] \
+     && awk -v s="$ks" -v u="${ku:-1}" -v l="$kloss" -v f="$FLOOR_LOSS" -v m="$METRIC" -v rk="$RANK_BY" \
+          'BEGIN{exit !((m == "" || s+0 > 0) && (rk != "mixed" || u+0 > 0) && l+0 <= f+0)}'; then
+    local recent; recent=$(degraded_switches)
+    if (( recent >= DEGRADED_SWITCH_MAX )); then
+      action=keep; load_row "$k"
+      WHY="6 小时内已降级切换 ${recent} 次（上限 DEGRADED_SWITCH_MAX=${DEGRADED_SWITCH_MAX}），先保持当前 IP；本来会换：${WHY}"
+    fi
+  fi
   [[ -n "$FASTEST" && "$IP" != "$FASTEST" && "$action" == switch ]] \
     && echo "（速度在最快的 ${SPEED_TOLERANCE}% 以内，选了丢包更少、延迟更低的这个；最快的是 ${FASTEST}）"
   SRC=$(label_of "$IP")
@@ -1452,17 +1573,19 @@ select_and_update() {
   echo "说明: $WHY"
   record_compare
 
-  # 兜底底线：选中的 IP 速度为 0 或低于 MIN_SPEED 时不动现有解析（手动指定保留中的不受底线限制）
-  if [[ -n "$METRIC" && -z "$HOLD" ]]; then
-    if awk -v s="$SPEED" 'BEGIN{exit !(s+0<=0)}'; then
-      [[ ( "$RANK_BY" == upload || "$RANK_BY" == mixed ) && "$UP_OK" -eq 0 ]] \
-        && die "上传测速全部失败：${UP_ERR:-未知原因}（检查 UPLOAD_URL，或改成自建的上传地址），保留现有解析"
-      die "${METRIC}速度全部为 0（测速地址可能不可用），保留现有解析"
-    elif awk -v s="$SPEED" -v m="$MIN_SPEED" 'BEGIN{exit !(s+0<m+0)}'; then
-      if [[ "$MODE" == pool ]]; then NOGOOD=1; return; fi
-      die "选中的也只有 ${SPEED} MB/s，低于底线 MIN_SPEED=${MIN_SPEED}，保留现有解析"
-    fi
+  # 兜底：选中的 IP 速度为 0 时不动现有解析（测速地址坏了；手动指定保留中的不受限制）。低于 MIN_SPEED 是高峰降级，见上面
+  if [[ -n "$METRIC" && -z "$HOLD" ]] && awk -v s="$SPEED" 'BEGIN{exit !(s+0<=0)}'; then
+    [[ ( "$RANK_BY" == upload || "$RANK_BY" == mixed ) && "$UP_OK" -eq 0 ]] \
+      && die "上传测速全部失败：${UP_ERR:-未知原因}（检查 UPLOAD_URL，或改成自建的上传地址），保留现有解析"
+    die "${METRIC}速度全部为 0（测速地址可能不可用），保留现有解析"
   fi
+  if [[ -n "$DEGRADED" ]]; then
+    local lim; if [[ -n "$LAT_RELAXED" ]]; then lim=$(limits_desc); else lim="${METRIC} ${MIN_SPEED} MB/s"; fi
+    if [[ "$action" == keep ]]; then WHY="高峰普遍变差，没有 IP 达到 ${lim}，当前仍是最好的之一（${WHY}）"
+    else WHY="高峰普遍变差，没有 IP 达到 ${lim}，换到比当前好的（${WHY}）"; fi
+    echo "降级: $WHY"
+  fi
+  [[ -z "$HOLD" ]] && degraded_mark
 
   state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT" "BASE_DL=$DL" "BASE_UL=$UL"
   if [[ "$IP" == "$OLD_IP" ]]; then
@@ -1474,6 +1597,7 @@ select_and_update() {
     '{type:$t, name:$n, content:$c, ttl:$ttl, proxied:false}')
   if [[ -n "$REC_ID" ]]; then cf PATCH "$API/$REC_ID" "$BODY"; else cf POST "$API" "$BODY"; fi
   KIND=updated
+  [[ -n "$DEGRADED" ]] && state_set "DEG_SWITCHES=$(degraded_switches list) $(date +%s)"
   echo "已更新 $CF_RECORD_NAME ($TYPE): ${OLD_IP:-<新建>} -> $IP"
 }
 
@@ -1490,14 +1614,16 @@ do_check() {
   if [[ $(rows latency.csv) -lt 1 ]]; then
     echo "当前 IP 本轮$(ip_lat_desc "$OLD_IP")，限制条件：$(limits_desc)"; NEXT=pool; return
   fi
+  base_ip=$(state_get BASE_IP); base_sp=$(state_get BASE_SPEED); base_lat=$(state_get BASE_LAT)
+  if [[ "$base_ip" != "$OLD_IP" ]]; then base_sp=""; base_lat=""; fi   # 基准不是这个 IP 的，作废
+  need=$(awk -v b="${base_sp:-0}" -v r="$HEALTH_RATIO" -v f="$MIN_SPEED" \
+           'BEGIN{ n = b * r / 100; if (n < f+0) n = f+0; printf "%.2f", n }')
+  RECHECK_BELOW=$need                                   # 低于健康线时先再测一次，一次抖动不触发复测榜单
   tail -n +2 latency.csv > candidates.csv
   speed_test
   k=$(row_of "$OLD_IP" result.csv)
   [[ -n "$k" ]] || { echo "当前 IP 测速没有结果"; NEXT=pool; return; }
   load_row "$k"; SRC=$(label_of "$IP")
-
-  base_ip=$(state_get BASE_IP); base_sp=$(state_get BASE_SPEED); base_lat=$(state_get BASE_LAT)
-  if [[ "$base_ip" != "$OLD_IP" ]]; then base_sp=""; base_lat=""; fi   # 基准不是这个 IP 的，作废
 
   # 丢包：上行最怕丢包，丢包率超过 HEALTH_LOSS 直接算变差
   if awk -v l="$LOSS" -v h="$HEALTH_LOSS" 'BEGIN{exit !(h+0 < 1 && l+0 > h+0)}'; then
@@ -1509,7 +1635,7 @@ do_check() {
     if [[ -z "$base_lat" ]] || awk -v l="$LAT" -v b="$base_lat" -v r="$HEALTH_RATIO" 'BEGIN{exit !(l+0 <= b*100/r)}'; then
       WHY="延迟 ${LAT} ms${base_lat:+（基准 ${base_lat} ms）}"
       [[ -n "$base_lat" ]] || state_set "BASE_IP=$IP" "BASE_LAT=$LAT"
-      KIND=healthy; echo "健康：$WHY"; return
+      KIND=healthy; echo "健康：$WHY"; degraded_mark; return
     fi
     echo "变差：延迟 ${LAT} ms，基准 ${base_lat} ms"; NEXT=pool; return
   fi
@@ -1523,18 +1649,16 @@ do_check() {
     if awk -v d="$DL" -v u="$UL" -v a="$nd" -v b="$nu" 'BEGIN{exit !(d+0 > 0 && u+0 > 0 && d+0 >= a+0 && u+0 >= b+0)}'; then
       WHY="下载 ${DL} / 上传 ${UL} MB/s${bd:+，基准 ${bd} / ${bu}}，健康线 ${nd} / ${nu}"
       [[ -n "$bd" ]] || state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT" "BASE_DL=$DL" "BASE_UL=$UL"
-      KIND=healthy; echo "健康：$WHY"; return
+      KIND=healthy; echo "健康：$WHY"; degraded_mark; return
     fi
     echo "变差：下载 ${DL} / 上传 ${UL} MB/s，健康线 ${nd} / ${nu}${bd:+（基准 ${bd} / ${bu} 的 ${HEALTH_RATIO}%）}"
     NEXT=pool; return
   fi
 
-  need=$(awk -v b="${base_sp:-0}" -v r="$HEALTH_RATIO" -v f="$MIN_SPEED" \
-           'BEGIN{ n = b * r / 100; if (n < f+0) n = f+0; printf "%.2f", n }')
   if awk -v s="$SPEED" -v n="$need" 'BEGIN{exit !(s+0 > 0 && s+0 >= n+0)}'; then
     WHY="${METRIC} ${SPEED} MB/s${base_sp:+，基准 ${base_sp} MB/s}，健康线 ${need} MB/s"
     [[ -n "$base_sp" ]] || state_set "BASE_IP=$IP" "BASE_SPEED=$SPEED" "BASE_LAT=$LAT"
-    KIND=healthy; echo "健康：$WHY"; return
+    KIND=healthy; echo "健康：$WHY"; degraded_mark; return
   fi
   echo "变差：${METRIC} ${SPEED} MB/s，健康线 ${need} MB/s${base_sp:+（基准 ${base_sp} 的 ${HEALTH_RATIO}%）}"
   NEXT=pool
@@ -1565,9 +1689,12 @@ do_pool() {
   (( RETEST_PINGS > 0 )) && PING_T=$RETEST_PINGS
   echo "复测榜单: $(wc -l < pool.txt) 个 IP（榜单 + 种子 + 历史好的 + 当前 IP）${PING_T:+，每个测 ${PING_T} 次延迟}"
   cp pool.csv pool.old; cp origin.map origin.old
-  ping_list pool.txt
+  ping_list pool.txt relax
   if [[ $(rows latency.csv) -lt 1 ]]; then
-    rm -f pool.old origin.old; echo "榜单里没有满足限制条件的 IP"; NEXT=full; return
+    rm -f pool.old origin.old; echo "榜单里没有能用的 IP（都连不上或丢包超过 FLOOR_LOSS）"; NEXT=full; return
+  fi
+  if [[ -n "$LAT_RELAXED" ]] && full_gap_ok; then
+    rm -f pool.old origin.old; echo "榜单里没有满足限制条件的 IP，补一次全量扫描"; NEXT=full; return
   fi
   pick_candidates "$PICK_PER_GROUP"
   add_current
@@ -1575,7 +1702,7 @@ do_pool() {
   keep_pool_members
   speed_test
   select_and_update
-  if [[ -n "$NOGOOD" ]]; then echo "榜单里没有达标的 IP"; NEXT=full; fi
+  if [[ -n "$NOGOOD" ]]; then echo "榜单里没有达标的 IP，补一次全量扫描"; NEXT=full; fi
 }
 
 # 把网段展开成 /24（cfst 每个 /24 随机测 1 个 IP）；比 /24 小的网段、单个 IP、IPv6 原样保留
@@ -1782,11 +1909,8 @@ while :; do
     full)  do_full ;;
   esac
   [[ -n "$NEXT" ]] || break
-  if [[ "$NEXT" == full && "$MODE" == pool ]]; then
-    last=$(state_get LAST_FULL); last=${last:-0}
-    if (( $(date +%s) - last < FULL_MIN_GAP * 60 )); then
-      die "榜单里没有达标的 IP，且 ${FULL_MIN_GAP} 分钟内刚做过全量扫描，本轮不再补扫，保留现有解析"
-    fi
+  if [[ "$NEXT" == full && "$MODE" == pool ]] && ! full_gap_ok; then
+    die "榜单里没有能用的 IP，且 ${FULL_MIN_GAP} 分钟内刚做过全量扫描，本轮不再补扫，保留现有解析"
   fi
   MODE=$NEXT
 done

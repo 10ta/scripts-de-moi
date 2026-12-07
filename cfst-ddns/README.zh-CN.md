@@ -150,11 +150,14 @@ systemctl enable --now cfst-ddns-bot
 | `PROBE_SECONDS` | ❌ | `2` | 当前 IP 本轮没测的方向补测几秒；0 = 显示上次的值 |
 | `LAT_SANE` | ❌ | `2` | 延迟中位数（ms）低于它就判定测速被本机代理接管 |
 | `LATENCY_SPLIT` / `PICK_PER_GROUP` | ❌ | `0` / `5` | 延迟分段界限（ms）和每段榜单大小 |
-| `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | 速度底线（MB/s）、切换门槛（%）、健康比例（%） |
+| `MIN_SPEED` / `SWITCH_MARGIN` / `HEALTH_RATIO` | ❌ | `0` / `20` / `70` | 达标速度（MB/s）、切换门槛（%）、健康比例（%） |
+| `FLOOR_LOSS` / `DEGRADED_SWITCH_MAX` | ❌ | `0.5` / `3` | 没有 IP 达标时：丢包超过多少的不要；6 小时内最多因此切换几次 |
 | `SPEED_TOLERANCE` | ❌ | `0` | 速度在最快的这个百分比以内时，先比丢包、再比延迟 |
 | `FULL_MIN_GAP` | ❌ | `120` | 全量扫描失败、榜单全不达标后，至少隔这么多分钟才再全量扫描 |
 | `POOL_AT` | ❌ | — | 每天几点不管健不健康都复测一次榜单，如 `"20:00 22:00"` |
 | `RETEST_PINGS` | ❌ | `0` | 巡检、复测、全量候选每个 IP 测几次延迟（`cfst -t`）；0 = cfst 默认 4 次 |
+| `RETEST_ROUNDS` / `RETEST_GAP` | ❌ | `3` / `15` | `RETEST_PINGS` 分几轮测、每轮隔几秒（连续握手太多会被限速，测出假丢包） |
+| `SPEED_RECHECK` | ❌ | `3` | 前几名和当前 IP 的速度低于 `MIN_SPEED × (1 + SWITCH_MARGIN%)` 时再测一次、取较好的（`mixed` 看较慢的方向）；0 = 不复测 |
 | `HEALTH_LOSS` / `LOSS_MARGIN` | ❌ | `1` / `0.05` | 巡检时丢包率超过多少算变差；`latency` / `mixed` 时丢包率低多少就切换 |
 | `TRACK_DAYS` / `PROVEN_KEEP` | ❌ | `7` / `5` | 排名用近几天同一时段的结果；晚高峰最好的几个 IP 每次都复测 |
 | `MANUAL_HOLD` | ❌ | `240` | Telegram 手动切换后保留多少分钟 |
@@ -217,6 +220,8 @@ flowchart LR
 - **路由几天才变，拥堵按小时变** → 全量延迟扫描一天一次；频繁运行的只是巡检当前 IP。
 - **延迟限制由脚本筛，不交给 cfst** → 日志能说清楚一个 IP 是连不上还是超出限制。
 - **两轮不会重叠** → `flock` 让新的一轮在上一轮没结束时直接跳过；每次运行最长 30 分钟。
+- **晚高峰整体变差不算失败** → `-tl` / `-tlr` / `MIN_SPEED` 是达标线。一个都不达标时改成和当前 IP 比：只去掉丢包超过 `FLOOR_LOSS`、连不上、速度为 0 的，第一名仍要比当前好出 `SWITCH_MARGIN`（丢包看 `LOSS_MARGIN`）才换。当前 IP 还能用时，6 小时内最多这样切换 `DEGRADED_SWITCH_MAX` 次。Telegram 只在进入降级、每次切换和恢复时通知。
+- **短时间的一次采样不算数** → `RETEST_PINGS` 分 `RETEST_ROUNDS` 轮、隔开测；门槛附近的速度测两次（`SPEED_RECHECK`）；巡检判定变差前先再测一次。
 - **全量扫描失败后不马上重试** → 每 `FULL_MIN_GAP` 最多全量扫描一次，直连坏了也不会每 5 分钟探测几千个 IP。同样的失败 2 小时内只发一次 Telegram。
 - **复测不会让榜单变少** → 某一轮暂时连不上的 IP 留在榜单里，到下次全量扫描再重建。
 - **一次测量不算数** → 测过的每个 IP 都记进 `track.csv`；排名用近 `TRACK_DAYS` 天同一时段（晚高峰 / 非高峰）的延迟、速度中位数和平均丢包，晚高峰最好的 `PROVEN_KEEP` 个 IP 每次复测都在。现在连不上的 IP，历史再好也不选。

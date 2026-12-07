@@ -14,15 +14,17 @@ make_fakes() {
   mkdir -p "$T/bin" "$T/opt" "$T/state"
   cat > "$T/opt/cfst" <<'EOF'
 #!/usr/bin/env bash
-f=; out=; dd=; prev=
-for a in "$@"; do [[ $prev == -f ]] && f=$a; [[ $prev == -o ]] && out=$a; [[ $a == -dd ]] && dd=1; prev=$a; done
+f=; out=; dd=; prev=; n=4
+for a in "$@"; do [[ $prev == -f ]] && f=$a; [[ $prev == -o ]] && out=$a; [[ $prev == -t ]] && n=$a; [[ $a == -dd ]] && dd=1; prev=$a; done
 echo "cfst $*" >> "$T/cfst.calls"
 rows=$(while read -r e; do
   [[ -n "$e" ]] || continue
   if [[ $e == */* ]]; then p=${e%.*}.; r=$(grep -m1 "^${p//./\\.}" "$T/table") || continue
   else r=$(grep -m1 "^${e//./\\.}," "$T/table") || continue; fi
   IFS=, read -r ip lat loss sp colo _ <<<"$r"
-  if [[ -n $dd ]]; then echo "$ip,4,4,$loss,$lat,0.00,N/A"; else echo "$ip,4,4,$loss,$lat,$sp,$colo"; fi
+  [[ -z $dd && -e "$T/speed.$ip" ]] && { sp=$(head -n1 "$T/speed.$ip"); sed -i 1d "$T/speed.$ip"; [[ -s "$T/speed.$ip" ]] || rm -f "$T/speed.$ip"; }   # 逐次给出的速度
+  rv=$(awk -v n="$n" -v l="$loss" 'BEGIN { printf "%d", n * (1 - l) + 0.5 }'); (( rv > 0 )) || continue   # 真 cfst 不输出全丢的
+  if [[ -n $dd ]]; then echo "$ip,$n,$rv,$loss,$lat,0.00,N/A"; else echo "$ip,$n,$rv,$loss,$lat,$sp,$colo"; fi
 done < "$f" | awk -F, '!s[$1]++')
 [[ -n "$rows" ]] || exit 0                      # 真 cfst 一个结果都没有时不写文件
 { echo 'IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码'
@@ -94,6 +96,7 @@ fresh() {
   export RANK_BY=download LATENCY_SPLIT=150 PICK_PER_GROUP=3 MIN_SPEED=1 SPEED_TOLERANCE=0 SWITCH_MARGIN=20
   export CFST_ARGS="-tl 250 -dt 5" FULL_MIN_GAP=120 FULL_AT=00:00 PEAK_HOURS=""
   export TRACK_DAYS=0 PROVEN_KEEP=5 RETEST_PINGS=0 HEALTH_LOSS=1 LOSS_MARGIN=0.05 MANUAL_HOLD=240
+  export RETEST_ROUNDS=3 RETEST_GAP=0 SPEED_RECHECK=3 FLOOR_LOSS=0.5 DEGRADED_SWITCH_MAX=3
   unset SEEDS_DNS SEEDS_URL SEED_ALLOW_OUTSIDE SONDE_URL SONDE_TOKEN POOL_AT USE_RANK USE_STAMP BOT_ONCE IP_SAMPLE INSTANCES PROBE_SECONDS
 }
 run() { bash "$SCRIPT" "$@" >> "$T/out.log" 2>&1; }
@@ -148,9 +151,9 @@ check "保留 104.17.0.9" '[[ $(dns) == 104.17.0.9 ]]'
 check "说明写「比当前 … 慢」" 'grep -q "比当前 8.79 MB/s 慢" "$T/out.log"'
 check "没有「只快 -」" '! grep -q "只快 -" "$T/out.log"'
 
-echo "没有 IP 满足延迟限制时，全量扫描放宽继续"
+echo "没有 IP 满足延迟限制时，全量扫描降级继续"
 fresh; CFST_ARGS="-tl 40" run full
-check "日志写了放宽" 'grep -q "本轮放宽" "$T/out.log"'
+check "日志写了降级" 'grep -q "本轮降级" "$T/out.log"'
 check "仍然更新了 DNS" '[[ $(dns) == 104.20.0.9 ]]'
 
 echo "种子：段外的默认丢弃，SEED_ALLOW_OUTSIDE=1 时保留"
@@ -175,11 +178,70 @@ export RANK_BY=download
 
 echo "复测多测几次延迟（RETEST_PINGS）、巡检看丢包（HEALTH_LOSS）"
 fresh; RETEST_PINGS=30 run full
-check "全量候选用 -t 30 复测" 'grep -q -- "-t 30 -f reping.txt" "$T/cfst.calls"'
+check "全量候选 30 次分 3 轮复测" '(( $(count "-t 10 -f reping.txt" "$T/cfst.calls") == 3 ))'
 printf '%s\n' 104.20.0.9,170,0.25,12.00,SJC 104.17.0.9,52,0.00,8.20,HKG > "$T/table"
 RETEST_PINGS=30 HEALTH_LOSS=0.1 run check
-check "巡检也用 -t 30" 'grep -q -- "-t 30 -f check.txt" "$T/cfst.calls"'
+check "巡检也分 3 轮" '(( $(count "-t 10 -f check.txt" "$T/cfst.calls") == 3 ))'
+RANK_BY=latency RETEST_PINGS=30 HEALTH_LOSS=0.1 run check
+check "3 轮合并出丢包率（每轮 10 次收 8 次 → 0.20）" 'grep -q "变差：丢包率 0.20" "$T/out.log"'
+RETEST_ROUNDS=1 RETEST_PINGS=30 run check
+check "RETEST_ROUNDS=1 时一次测完" 'grep -q -- "-t 30 -f check.txt" "$T/cfst.calls"'
 check "丢包 0.25 超过 HEALTH_LOSS=0.1 → 复测榜单" 'grep -q "超过 HEALTH_LOSS" "$T/out.log" && grep -q "===== 复测榜单" "$T/out.log"'
+
+echo "高峰降级：全部低于 MIN_SPEED 时和当前 IP 比，比当前好出门槛就换，不算失败"
+fresh; export MIN_SPEED=10
+printf '%s\n' 104.17.0.9,52,0.00,2.00,HKG 104.20.0.9,170,0.00,3.00,SJC > "$T/table"
+run full
+check "换到比当前快 50% 的 104.20.0.9" '[[ $(dns) == 104.20.0.9 ]]'
+check "简报标题写高峰降级，没有失败简报" '(( $(tg_count "高峰降级，换到更好的 IP") == 1 && $(tg_count 更新失败) == 0 ))'
+check "记下了进入降级的时间" '(( $(st DEGRADED_AT) > 0 ))'
+printf '%s\n' 104.20.0.9,170,0.00,3.00,SJC 104.17.0.9,52,0.00,3.30,HKG > "$T/table"
+run pool
+check "只快 10%，保持当前" '[[ $(dns) == 104.20.0.9 ]] && grep -q "当前仍是最好的之一" "$T/out.log"'
+check "降级中结果没变：不再发 Telegram" '(( $(grep -c -- "-----" "$T/tg.log") == 1 ))'
+printf '%s\n' 104.20.0.9,170,0.00,12.00,SJC 104.17.0.9,52,0.00,8.20,HKG > "$T/table"
+run pool
+check "重新达标：发恢复简报，清掉降级状态" '(( $(tg_count "已恢复：重新有 IP 达标") == 1 && $(st DEGRADED_AT) == 0 ))'
+export MIN_SPEED=1
+
+echo "高峰降级：复测榜单不达标且可以全量时，先补全量扫描"
+fresh; export MIN_SPEED=50
+run full
+FULL_MIN_GAP=0 run pool
+check "复测 → 全量扫描" 'grep -q "补一次全量扫描" "$T/out.log" && grep -q "===== 全量扫描" "$T/out.log"'
+check "全量后按当前 IP 比较，换到最快的" '[[ $(dns) == 104.20.0.9 ]] && (( $(tg_count 更新失败) == 0 ))'
+export MIN_SPEED=1
+
+echo "高峰降级：6 小时内的切换次数有上限（DEGRADED_SWITCH_MAX）"
+fresh; export MIN_SPEED=50 DEGRADED_SWITCH_MAX=1
+run full
+check "第一次降级切换照常" '[[ $(dns) == 104.20.0.9 ]]'
+printf '%s\n' 104.20.0.9,170,0.00,12.00,SJC 104.17.0.9,52,0.00,30.00,HKG > "$T/table"
+run pool
+check "第二次超过上限，保持当前" '[[ $(dns) == 104.20.0.9 ]] && grep -q "6 小时内已降级切换 1 次" "$T/out.log"'
+printf '%s\n' 104.17.0.9,52,0.00,30.00,HKG > "$T/table"
+run pool
+check "当前 IP 连不上了，不受上限限制" '[[ $(dns) == 104.17.0.9 ]]'
+export MIN_SPEED=1 DEGRADED_SWITCH_MAX=3
+
+echo "高峰降级：复测榜单时没有 IP 满足延迟限制，丢包超过 FLOOR_LOSS 的不要"
+fresh; run full
+printf '%s\n' 104.20.0.9,170,0.60,12.00,SJC 104.17.0.9,52,0.25,8.20,HKG 104.18.0.9,175,0.00,9.00,LAX > "$T/table"
+CFST_ARGS="-tl 100 -tlr 0.1" run pool
+check "降级到丢包 ≤0.5，不报失败" 'grep -q "本轮降级" "$T/out.log" && (( $(tg_count 更新失败) == 0 ))'
+check "丢包 0.6 的当前 IP 被换到 104.18.0.9" '[[ $(dns) == 104.18.0.9 ]]'
+
+echo "测速抖动：门槛附近的再测一次，取较好的（SPEED_RECHECK）"
+fresh
+printf '%s\n' 104.17.0.9,52,0.00,8.20,HKG 104.20.0.9,170,0.00,12.00,SJC > "$T/table"
+printf '%s\n' 0.30 12.00 > "$T/speed.104.20.0.9"
+run full
+check "104.20.0.9 第一次 0.30，复测 12.00，被选中" '[[ $(dns) == 104.20.0.9 ]] && grep -q "0.30 → 12.00" "$T/out.log"'
+fresh
+printf '%s\n' 104.17.0.9,52,0.00,8.20,HKG 104.20.0.9,170,0.00,12.00,SJC > "$T/table"
+printf '%s\n' 0.30 12.00 > "$T/speed.104.20.0.9"
+SPEED_RECHECK=0 run full
+check "SPEED_RECHECK=0 不复测，保持当前" '[[ $(dns) == 104.17.0.9 ]]'
 
 echo "定时复测（POOL_AT）"
 fresh; run full
