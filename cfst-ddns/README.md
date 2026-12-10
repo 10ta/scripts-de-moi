@@ -128,6 +128,14 @@ Then send the bot `/pool`: one message per target with rank, colo, ms, loss, MB/
 
 Prints, per target and per peak/off-peak, the average best result from the official scan vs. seeds over 30 days.
 
+### Investigate peak-hour disconnects
+
+```bash
+bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
+```
+
+Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv`, cfst-ddns events per day (healthy, worse, degraded, switched, failed), and sing-box WARN/ERROR lines by outbound, error type and 10-minute bucket, so disconnects can be lined up with loss and switches.
+
 ### Change the schedule
 
 Edit `FULL_AT`, `PEAK_HOURS`, `PEAK_EVERY` or `OFFPEAK_EVERY` in `/etc/cfst-ddns.env`; the next timer tick uses it, nothing to restart.

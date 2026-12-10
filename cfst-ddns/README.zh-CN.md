@@ -128,6 +128,14 @@ systemctl enable --now cfst-ddns-bot
 
 按目标、按晚高峰 / 非高峰，打印最近 30 天官方扫描和种子的平均最佳成绩。
 
+### 排查晚高峰断线
+
+```bash
+bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
+```
+
+只读。汇总最近 5 天晚高峰：各机房的延迟 / 丢包 / 速度（来自 `track.csv`）、cfst-ddns 每天的健康 / 变差 / 降级 / 切换 / 失败次数，以及 sing-box 的 WARN / ERROR 按出站、错误类型和 10 分钟分桶，好把断线和丢包、切换对上时间。
+
 ### 改时间表
 
 改 `/etc/cfst-ddns.env` 里的 `FULL_AT`、`PEAK_HOURS`、`PEAK_EVERY` 或 `OFFPEAK_EVERY`，下一次触发就生效，不用重启。

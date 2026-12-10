@@ -517,6 +517,7 @@ systemctl start cfst-ddns@pool              # 立即复测榜单
 systemctl start cfst-ddns@full              # 立即全量扫描
 journalctl -ft cfst-ddns-bot --output cat   # Telegram 命令的日志
 cat /var/lib/cfst-ddns/cf-up/state          # 上次全量/巡检时间（Unix 时间戳）、当前 IP 的基准
+bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box   # 晚高峰断线排查（只读）：各机房丢包、cfst 事件、sing-box 错误
 ```
 
 改时间表：只改 `/etc/cfst-ddns.env` 里的 `FULL_AT` / `PEAK_HOURS` / `PEAK_EVERY` / `OFFPEAK_EVERY`，下一次触发就生效，不用重启任何东西。
