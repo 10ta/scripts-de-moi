@@ -2,7 +2,7 @@
 
 ## Project overview
 
-- scripts-de-moi: personal Debian server scripts (quota bot, CDT cost fuse, CDN IP selection, WARP upkeep, server setup) plus couverture, a French text-difficulty CLI. Human docs: [README.md](README.md).
+- scripts-de-moi: personal Debian server scripts (quota bot, CDT cost fuse, CDN IP selection, WARP upkeep, server setup, diskfree disk-space reclaimer) plus couverture, a French text-difficulty CLI. Human docs: [README.md](README.md).
 - Type: collection repo (F). Sub-tools are CLI/timer scripts (A) plus one long-running bot (C).
 - Runs on: Debian + systemd, as root. Stack: bash, Python 3 (cdt-guard: stdlib only; traffic-bot: venv with `python-telegram-bot[job-queue]`, `boto3`, `requests`, `oci`), `curl`, `jq`.
 - The owner's interactive shell is fish; servers are administered as root.
@@ -16,7 +16,8 @@
 | cfst-ddns tests (offline: fake cfst, fake Cloudflare / Telegram API; no root) | `bash cfst-ddns/tests/run.sh` |
 | couverture tests (stdlib, offline) | `python3 -m unittest discover couverture/tests` |
 | couverture data rebuild (needs Lexique383.txt, wordfreq `large_fr.msgpack.gz`, `msgpack`) | `python3 couverture/build_data.py Lexique383.txt large_fr.msgpack.gz` |
-| Syntax-check shell | `bash -n brutal-cn.sh cfst-ddns/cfst-ddns.sh warp-keeper/warp-keeper.sh upsing.sh debian-init.sh */install.sh */update.sh` |
+| diskfree tests (offline: fake HOME, `/proc`, `/var`; stubbed pnpm / apt-get / journalctl) | `bash diskfree/tests/run.sh` |
+| Syntax-check shell | `bash -n brutal-cn.sh cfst-ddns/cfst-ddns.sh warp-keeper/warp-keeper.sh upsing.sh debian-init.sh diskfree/diskfree.sh */install.sh */update.sh` |
 | Syntax-check Python | `python3 -m py_compile traffic-bot/bot.py CDT-Management/cdt_guard.py couverture/couverture.py couverture/build_data.py` |
 | Deploy on a server | `cd /opt/scripts-de-moi && git am -3 *.patch && rm *.patch && git push && ./update.sh` |
 | Deployed vs repo versions | `./update.sh --status` |
@@ -27,10 +28,11 @@ No test venv? `python3 -m venv /tmp/v && /tmp/v/bin/pip install "python-telegram
 
 - `traffic-bot/bot.py` — the whole bot. One `get_<provider>_data()` per source returns a `Section`; `PROVIDERS` lists them; `collect_sections()` runs them in threads with `PROVIDER_TIMEOUT_SEC`; `evaluate_alerts()` dedups alerts; `sonde_report()` builds the panel payload. The env template lives inside `traffic-bot/install.sh` (`write_env`, `ensure_line`).
 - `CDT-Management/cdt_guard.py` — `check()` is the fuse logic; `rpc()` signs Aliyun RPC calls; `get_komari()` / `komari_track()` read and accumulate Komari's monthly upload; `apply_request()` takes traffic-bot's `/cdt hold|release`; `sonde_due()` throttles Sonde. `init.sh` installs and configures (`init.sh komari` for Komari only).
-- `cfst-ddns/cfst-ddns.sh` — `do_check` / `do_pool` / `do_full` are the three levels; `select_and_update` decides and writes DNS; `notify` / `sonde_report` format output; `do_use` and `run_bot` / `bot_*` are the Telegram switch. `cfst-ddns/tools/peak-report.sh` is a read-only peak-hour report (track.csv by colo, cfst-ddns journal events, sing-box errors), run from the repo clone and not installed; its awk must stay mawk-compatible (no `asorti`, no `{m,n}`).
+- `cfst-ddns/cfst-ddns.sh` — `do_check` / `do_pool` / `do_full` are the three levels; `select_and_update` decides and writes DNS; `notify` / `sonde_report` format output; `do_use` and `run_bot` / `bot_*` are the Telegram switch. `cfst-ddns/tools/peak-report.sh` is a read-only peak-hour report (track.csv by colo, cfst-ddns journal events, sing-box errors incl. same-second HTTP/2 mass drops and xmux breaker/evict lines; journal shown in the env `TIMEZONE`), run from the repo clone and not installed; its awk must stay mawk-compatible (no `asorti`, no `{m,n}`).
 - `warp-keeper/warp-keeper.sh` — `cmd_check` is the self-healing ladder; `build_fragment` writes the sing-box JSON.
 - `brutal-cn.sh` — config constants at the top; embedded Python (`PY_HELPER`) builds the add/delete plan.
 - `couverture/couverture.py` — `analyse()` counts known tokens; `vcita_known()` reads a VCita export; `vocab_test()` is the one-key test (keys `.` / `,` / Backspace / `q`, pseudo-word correction, saves `~/.local/state/couverture/niveau.json`, which `main()` uses as default `--top`). `build_data.py` regenerates `rank_fr.tsv.gz`, `form2lemma.json.gz`, `pseudo.txt`. Not installed; not in `update.sh` / `uninstall.sh`.
+- `diskfree/diskfree.sh` — `RULES` lists the items; each `scan_<id>` fills `R_LEVEL` (safe / regen / ask / info), `R_BYTES`, `R_DESC`, `R_PATHS`; an optional `act_<id>` replaces plain `rm_path`. `report()` is read-only; `clean_one()` re-scans before deleting. `DISKFREE_SYS` / `DISKFREE_PROC` redirect `/var` and `/proc` for tests. Not installed; not in `update.sh` / `uninstall.sh`.
 - `update.sh`, `uninstall.sh` (root) — iterate over installed tools. `docs/` — pages for the root-level scripts.
 
 ## Conventions
@@ -86,7 +88,7 @@ No test venv? `python3 -m venv /tmp/v && /tmp/v/bin/pip install "python-telegram
 
 ## Before you finish
 
-- [ ] All four test suites pass (cdt-guard, traffic-bot, cfst-ddns, couverture); `bash -n` and `py_compile` are clean.
+- [ ] All five test suites pass (cdt-guard, traffic-bot, cfst-ddns, couverture, diskfree); `bash -n` and `py_compile` are clean.
 - [ ] Docs synced: changed a command, config key, default or behavior → update the tool's `README.md` **and** `README.zh-CN.md`, its `docs/MANUAL.zh-CN.md`, the env template, and this file if an invariant moved.
 - [ ] New env key → add it to the env template (`*.env.example` or `install.sh`) and the README config table.
 - [ ] Output still scrubbed (no IP / domain / URL in Telegram or Sonde).

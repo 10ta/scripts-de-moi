@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # 晚高峰断线排查（只读：不测速、不改 DNS、不写任何文件）。在跑 cfst-ddns 和 sing-box 的那台机器上运行：
-#   bash cfst-ddns/tools/peak-report.sh [天数，默认 5] [sing-box 的 systemd 单元名，默认 sing-box]
+#   bash cfst-ddns/tools/peak-report.sh [天数，默认 5] [sing-box 的 systemd 单元名或日志文件，默认 sing-box]
 # 输出三段：
 #   ① 各机房在晚高峰 / 非高峰的测量汇总（来自 track.csv：每次测过的每个 IP）
 #   ② cfst-ddns 晚高峰的事件：每天的健康 / 变差 / 降级 / 切换 / 失败次数，以及除「健康」外的每一条
-#   ③ sing-box 晚高峰的错误：按 10 分钟分桶，按出站和错误类型汇总——断线发生在什么时候、是哪条腿、是超时还是被重置
+#   ③ sing-box 晚高峰的错误：集体断线（同一秒很多条流一起断 = 复用的底层连接坏了）、xmux 熔断 / 剔除、
+#      按出站 × 错误类型汇总、按 10 分钟分桶
+# 晚高峰和 cfst-ddns 一样按 /etc/cfst-ddns.env 的 TIMEZONE 算（journal 按这个时区显示，不用系统时区）
 set -uo pipefail
 shopt -s nullglob
-DAYS=${1:-5}; SB_UNIT=${2:-sing-box}
+DAYS=${1:-5}; SB_SRC=${2:-sing-box}
 SD=${STATE_DIRECTORY:-/var/lib/cfst-ddns}
-PEAK=$( (set -a; . /etc/cfst-ddns.env >/dev/null 2>&1; echo "${PEAK_HOURS-19-24}") )
+IFS="|" read -r PEAK TZONE < <( (set -a; . /etc/cfst-ddns.env >/dev/null 2>&1; echo "${PEAK_HOURS-19-24}|${TIMEZONE:-Asia/Taipei}") )
 [[ "$PEAK" == *-* ]] || PEAK=19-24
+TZONE=${TZONE:-Asia/Taipei}
 PS=$((10#${PEAK%-*})); PE=$((10#${PEAK#*-}))
 SINCE=$(( $(date +%s) - DAYS * 86400 ))
 # 小时 h 是否在晚高峰（和 cfst-ddns.sh 的 is_peak 同一规则，跨午夜也认）
 INPEAK='function inpeak(h) { h += 0; return (ps < pe) ? (h >= ps && h < pe) : (h >= ps || h < pe) }'
+# 从一行里取出「日期 时间」：journal 的 short-iso（2026-12-10T21:30:05）和 sing-box 自己的（2026-12-10 21:30:05）都认
+TSOF='function tsof(l) { if (match(l, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) return substr(l, RSTART, RLENGTH); return "" }'
+jctl() { TZ="$TZONE" journalctl --since "-${DAYS}d" -o short-iso --no-pager "$@"; }
 
-echo "========== 最近 ${DAYS} 天，晚高峰 ${PEAK} 点 =========="
+echo "========== 最近 ${DAYS} 天，晚高峰 ${PEAK} 点（${TZONE}）=========="
 echo
 echo "① 各机房测量汇总（ms / loss 取中位数 / 平均；坏样本 = 丢包 > 0.1 的次数占比）"
 colos=("$SD"/*/colo.cache)
@@ -41,9 +47,11 @@ done
 
 echo
 echo "② cfst-ddns 晚高峰事件"
-ev=$(journalctl -t cfst-ddns --since "-${DAYS}d" -o short-iso --no-pager 2>/dev/null | awk -v ps="$PS" -v pe="$PE" "$INPEAK"'
-  { h = substr($1, 12, 2); if (!inpeak(h)) next
-    d = substr($1, 6, 5); tm = substr($1, 12, 5); msg = $0; sub(/^[^ ]+ [^ ]+ [^ ]+: /, "", msg) }
+raw=$(jctl -t cfst-ddns 2>&1); n=$(grep -c . <<<"$raw")
+echo "（journal 里读到 ${n} 行；第一行：$(head -n1 <<<"$raw" | cut -c1-80)）"
+ev=$(awk -v ps="$PS" -v pe="$PE" "$INPEAK $TSOF"'
+  { ts = tsof($0); if (ts == "" || !inpeak(substr(ts, 12, 2))) next
+    d = substr(ts, 6, 5); tm = substr(ts, 12, 5); msg = $0; sub(/^[^ ]+ [^ ]+ [^ ]+: /, "", msg) }
   msg ~ /^##########/ { lab = msg; sub(/^#+ */, "", lab); sub(/ *#.*/, "", lab); next }
   { e = "" }
   msg ~ /^健康：/ { e = 1 } msg ~ /^变差：丢包/ { e = 2 } msg ~ /^变差：/ && e == "" { e = 3 }
@@ -51,33 +59,60 @@ ev=$(journalctl -t cfst-ddns --since "-${DAYS}d" -o short-iso --no-pager 2>/dev/
   e == "" { next }
   { cnt[d, e]++; days[d] = 1
     if (e != 1) { gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "*", msg); print "L\t" d " " tm " [" lab "] " substr(msg, 1, 90) } }
-  END { for (d in days) { printf "T\t%-6s", d; for (i = 1; i <= 7; i++) printf " %8d", cnt[d, i]; print "" } }')
+  END { for (d in days) { printf "T\t%-6s", d; for (i = 1; i <= 7; i++) printf " %8d", cnt[d, i]; print "" } }' <<<"$raw")
 printf '%-6s %8s %8s %8s %8s %8s %8s %8s\n' 日期 健康 变差丢包 变差 降级 切换 恢复 失败
 grep '^T' <<<"$ev" | cut -f2- | sort
 echo
-grep '^L' <<<"$ev" | cut -f2-
+grep '^L' <<<"$ev" | cut -f2- | tail -n 60
 
 echo
-echo "③ sing-box 晚高峰错误（单元 ${SB_UNIT}）"
-sb=$(journalctl -u "$SB_UNIT" --since "-${DAYS}d" -o short-iso --no-pager 2>/dev/null | awk -v ps="$PS" -v pe="$PE" "$INPEAK"'
-  { h = substr($1, 12, 2); if (!inpeak(h)) next }
-  !/ERROR|FATAL|WARN/ { next }
-  { d = substr($1, 6, 5); b = substr($1, 12, 4) "0"
-    ob = "?"; if (match($0, /outbound\/[a-z0-9_-]+\[[^]]*\]/)) ob = substr($0, RSTART + 9, RLENGTH - 9)
+if [[ -f "$SB_SRC" ]]; then
+  echo "③ sing-box 晚高峰错误（日志文件 ${SB_SRC}）"
+  sbin() { case "$SB_SRC" in *.gz) zcat -- "$SB_SRC" ;; *) cat -- "$SB_SRC" ;; esac; }
+else
+  echo "③ sing-box 晚高峰错误（单元 ${SB_SRC}）"
+  sbin() { jctl -u "$SB_SRC" 2>&1; }
+fi
+# 一条连接的 ID 在 [ID 耗时] 里：从 outbound 那行记下 ID → 出站，报错那行用 ID 找回它走的哪个出站
+sb=$(sbin | awk -v ps="$PS" -v pe="$PE" "$INPEAK $TSOF"'
+  { nr++; ts = tsof($0); if (ts == "") next
+    if (first == "") first = ts; last = ts
+    h = substr(ts, 12, 2); hn = (h + 1) % 24
+    if (!inpeak(h) && !inpeak(hn)) next                 # 高峰前一小时也看：连接可能是那时建的
+    id = ""; if (match($0, /\[[0-9]+ /)) id = substr($0, RSTART + 1, RLENGTH - 2)
+    if (id != "" && match($0, /outbound\/[a-z0-9_-]+\[[^]]*\]/)) ob[id] = substr($0, RSTART + 9, RLENGTH - 9)
+    if (!inpeak(h)) next
+    d = substr(ts, 6, 5); b = d " " substr(ts, 12, 4) "0"; sec = substr(ts, 6, 14) }
+  /xmux: breaker tripped/ { brk[b]++; nbrk++; next }
+  /xmux: evicted connection/ { c = "?"; if (match($0, /cause=[a-z_]+/)) c = substr($0, RSTART + 6, RLENGTH - 6); ev[c]++; nev++; next }
+  / ERROR / {
     k = "其他"
-    if ($0 ~ /reset by peer|RST/) k = "被重置"
+    if ($0 ~ /stream error/) k = ($0 ~ /INTERNAL_ERROR/) ? "H2 流被重置(INTERNAL_ERROR)" : "H2 流错误"
+    else if ($0 ~ /reset by peer/) k = "TCP 被重置"
     else if ($0 ~ /i\/o timeout|deadline exceeded|timed out|timeout/) k = "超时"
-    else if ($0 ~ /handshake|tls:|TLS/) k = "TLS握手"
+    else if ($0 ~ /handshake|tls:/) k = "TLS 握手"
     else if ($0 ~ /EOF/) k = "EOF"
     else if ($0 ~ /refused/) k = "拒绝连接"
     else if ($0 ~ /no route|unreachable/) k = "不可达"
-    bk[d " " b]++; kind[ob " " k]++ }
-  END { for (x in kind) printf "K\t%6d  %s\n", kind[x], x; for (x in bk) printf "B\t%6d  %s\n", bk[x], x }')
-if [[ -z "$sb" ]]; then
-  echo "（晚高峰没有 WARN / ERROR：sing-box 日志级别可能高于 warn，或单元名不对）"
+    o = (id in ob) ? ob[id] : "?"
+    tot++; bk[b]++; kind[o " | " k]++
+    if (k ~ /^H2/) { s2[sec]++; so[sec] = o } }
+  END {
+    printf "S\t读到 %d 行，时间范围 %s ～ %s\n", nr, first, last
+    for (x in kind) printf "K\t%6d  %s\n", kind[x], x
+    for (x in bk) printf "B\t%6d  %s  熔断 %d\n", bk[x], x, brk[x]
+    nm = 0; for (x in s2) if (s2[x] >= 5) { nm++; printf "M\t%4d 条  %s  %s\n", s2[x], x, so[x] }
+    printf "X\t集体断线（同一秒 ≥5 条 H2 流一起断）%d 次；xmux 熔断 %d 次；剔除连接 %d 次", nm, nbrk, nev
+    for (c in ev) printf "（%s %d）", c, ev[c]; print "" }')
+grep '^S' <<<"$sb" | cut -f2-
+if ! grep -q '^[KBM]' <<<"$sb"; then
+  echo "（晚高峰没有 ERROR：看上面的时间范围——trace 级别日志量很大，journald 可能早把前几天轮转掉了；或者单元名 / 文件不对）"
 else
-  echo "按出站 × 类型（条数 出站 类型）："
-  grep '^K' <<<"$sb" | cut -f2- | sort -rn
-  echo "错误最多的 15 个 10 分钟（条数 日期 时间）："
+  grep '^X' <<<"$sb" | cut -f2-
+  echo "按出站 | 类型（条数）："
+  grep '^K' <<<"$sb" | cut -f2- | sort -rn | head -n 20
+  echo "集体断线最大的 15 次（条数 时间 出站）："
+  grep '^M' <<<"$sb" | cut -f2- | sort -rn | head -n 15
+  echo "错误最多的 15 个 10 分钟（条数 日期 时间 熔断次数）："
   grep '^B' <<<"$sb" | cut -f2- | sort -rn | head -n 15
 fi

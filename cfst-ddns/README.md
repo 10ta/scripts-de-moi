@@ -134,7 +134,7 @@ Prints, per target and per peak/off-peak, the average best result from the offic
 bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
 ```
 
-Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv`, cfst-ddns events per day (healthy, worse, degraded, switched, failed), and sing-box WARN/ERROR lines by outbound, error type and 10-minute bucket, so disconnects can be lined up with loss and switches.
+Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv`, cfst-ddns events per day (healthy, worse, degraded, switched, failed), and sing-box errors: mass drops (≥5 HTTP/2 streams failing in the same second, i.e. the shared xhttp/xmux connection died), xmux breaker trips and evictions, errors by outbound × type and by 10-minute bucket. Peak hours follow `TIMEZONE` from `/etc/cfst-ddns.env`, not the system time zone. The second argument may also be a sing-box log file (`.gz` works).
 
 ### Change the schedule
 
