@@ -122,7 +122,7 @@ APP=/opt/cfst-ddns
 ver() { sed -n 's/^VERSION="\(.*\)"/\1/p' "$1" | head -1; }
 
 if (( STATUS )); then
-  echo "cfst-ddns     仓库 $(short)（v$(ver cfst-ddns.sh)）· 已部署 $(deployed_of "$APP/DEPLOYED")（v$(ver "$APP/cfst-ddns.sh")）· timer $(systemctl is-active cfst-ddns.timer 2>/dev/null || true)"
+  echo "cfst-ddns     仓库 $(short)（v$(ver cfst-ddns.sh)）· 已部署 $(deployed_of "$APP/DEPLOYED")（v$(ver "$APP/cfst-ddns.sh")）· timer $(systemctl is-active cfst-ddns.timer 2>/dev/null || true) · netwatch $(systemctl is-active cfst-ddns-netwatch.timer 2>/dev/null || true)"
   cmp -s cfst-ddns.sh "$APP/cfst-ddns.sh" && echo "              和仓库一致" || echo "              ${Y}和仓库不一致，需要更新${N}"
   exit 0
 fi
@@ -132,12 +132,16 @@ sync_repo
 
 step "部署（install.sh）"
 bash -n cfst-ddns.sh || die "cfst-ddns.sh 有语法错误，没有部署"
+if command -v python3 >/dev/null; then
+  python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' netwatch.py || die "netwatch.py 有语法错误，没有部署"
+fi
 LOG=$(mktemp)   # 不用固定的 /tmp 文件名：root 写可预测的路径可能被软链接劫持
 bash install.sh </dev/null >"$LOG" 2>&1 || { cat "$LOG"; rm -f "$LOG"; die "install.sh 失败"; }
-grep -E "已重启|跳过下载|下载 cfst|移除旧版|注意|^UID|^⚠|^  " "$LOG" | grep -vE "^  [0-9]\. |^ {6,}" | sed 's/^/  /' || true
+grep -E "已重启|跳过下载|下载 cfst|移除旧版|注意|^UID|^netwatch|^⚠|^  " "$LOG" | grep -vE "^  [0-9]\. |^ {6,}" | sed 's/^/  /' || true
 systemctl is-enabled --quiet cfst-ddns-bot.service 2>/dev/null && restarted cfst-ddns-bot.service
 rm -f "$LOG"
 same_file cfst-ddns.sh "$APP/cfst-ddns.sh"
+same_file netwatch.py "$APP/netwatch.py"
 if systemctl is-enabled --quiet cfst-ddns.timer 2>/dev/null; then
   ok "cfst-ddns.timer 已启用，下一轮（5 分钟内）就用 v$(ver "$APP/cfst-ddns.sh")"
 else

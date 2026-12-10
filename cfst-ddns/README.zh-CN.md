@@ -81,6 +81,7 @@ systemctl start cfst-ddns@full
 - sing-box TUN 的 `exclude_uid` 没包含这个 UID 时给出警告（不改 sing-box 配置）。
 - 把 `cfst` 和脚本装到 `/opt/cfst-ddns/`，单元文件装到 `/etc/systemd/system/`。
 - 只在首次安装时把 `cfst-ddns.env.example` 复制成 `/etc/cfst-ddns.env`。
+- 启用 `cfst-ddns-netwatch.timer`（常态观测，见下文），env 里写了 `NETWATCH=0` 时停掉；env 里还没有 `NETWATCH_PROXY` 时，找 sing-box 里第一个监听 `127.x`、没被路由规则按入站单独指定去向的 `mixed` / `socks` 入站，追加进 env。
 - GitHub 下载慢时设 `GH_PROXY=https://<你的镜像>/`；`UPDATE_CFST=1` 会重新下载 cfst。
 
 ### 配合 sing-box TUN
@@ -136,6 +137,24 @@ bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
 
 只读。汇总最近 5 天晚高峰：各机房的延迟 / 丢包 / 速度（来自 `track.csv`）、cfst-ddns 每天的健康 / 变差 / 降级 / 切换 / 失败次数，以及 sing-box 的错误：集体断线（同一秒 ≥5 条 HTTP/2 流一起断，即复用的 xhttp/xmux 底层连接坏了；附这些流已存活多久、同一秒上行是否也被服务端结束）、xmux 熔断和剔除、按出站 × 类型和 10 分钟分桶的错误数。晚高峰按 `/etc/cfst-ddns.env` 的 `TIMEZONE` 算，不看系统时区。第二个参数也可以是 sing-box 的日志文件（支持 `.gz`）。
 
+### 常态观测（netwatch）
+
+```bash
+python3 /opt/cfst-ddns/netwatch.py report 5
+python3 /opt/cfst-ddns/netwatch.py status
+python3 /opt/cfst-ddns/netwatch.py sql "SELECT lt(ts), kind, ob, age FROM sb_err WHERE pk(ts) ORDER BY ts DESC LIMIT 20"
+```
+
+`cfst-ddns-netwatch.timer` 每分钟以 `cfst-ddns` 用户运行一次 `netwatch.py collect`（直连探测不经过 TUN），数据存进 `/var/lib/cfst-ddns/netwatch.db`（SQLite，保留 `NETWATCH_DAYS` 天）。只观测：不测速、不改 DNS、不发 Telegram / Sonde。每分钟记下：
+
+- 直连 TCP 握手：每个实例当前的 IP 和榜单前 `NETWATCH_ALT` 名备选，各 `NETWATCH_PINGS` 次（失败数、≥900 ms = SYN 重传过、延迟中位数）；
+- 经本机 sing-box 代理（`NETWATCH_PROXY` → `NETWATCH_URL`）的两次请求，以及走的哪个出站；
+- sing-box 连到各实例当前 IP 的 TCP 连接（`ss -ti`）：条数、被替换的连接、重传、RTT；
+- 本机 TCP 重传率、默认网卡收发速率，以及当时 cfst 是否在测速（这些分钟不计入探测统计）；
+- sing-box 的错误（出站、类型、连接存活时长）、xmux 熔断 / 剔除 / 新建连接、上行被服务端结束：增量读 `NETWATCH_SB` 的 journal（或日志文件），第一次运行补读 3 天。
+
+`report` 输出：按小时（晚高峰标 `*`）对比直连丢包和代理失败、H2 断流；各机房晚高峰 / 非高峰的握手丢包；每次集体断线和那一分钟的探测丢包、重传率、流量；每天晚高峰汇总；按出站 × 类型的错误；最差的 15 分钟。`sql` 做只读查询，`lt(ts)` / `lh(ts)` / `ld(ts)` / `pk(ts)` 换成本地时间 / 小时 / 日期 / 是否晚高峰。
+
 ### 改时间表
 
 改 `/etc/cfst-ddns.env` 里的 `FULL_AT`、`PEAK_HOURS`、`PEAK_EVERY` 或 `OFFPEAK_EVERY`，下一次触发就生效，不用重启。
@@ -176,6 +195,10 @@ bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
 | `TG_NOTIFY_CHECK` | ❌ | `off` | 巡检发现当前 IP 健康时也发一条 |
 | `TG_CMD_BOT_TOKEN` | ❌ | `TG_BOT_TOKEN` | 命令单独用一个 bot（主 bot 的 token 已被别的程序收消息时） |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | 上报 Sonde 面板 |
+| `NETWATCH` / `NETWATCH_DAYS` | ❌ | `1` / `30` | 常态观测开关（`update.sh` 时生效）；保留天数 |
+| `NETWATCH_PROXY` / `NETWATCH_URL` | ❌ | 自动找 / `https://www.gstatic.com/generate_204` | 每分钟代理探测用的本机代理和地址；代理留空 = 不探测 |
+| `NETWATCH_SB` | ❌ | `sing-box` | sing-box 的 systemd 单元，或日志文件绝对路径；留空 = 不读 |
+| `NETWATCH_PINGS` / `NETWATCH_ALT` | ❌ | `10` / `2` | 每个 IP 每分钟握手次数；除当前 IP 外探测榜单前几名 |
 | `CFST_UID` | ❌ | `950` | 用户 `cfst-ddns` 的 UID，由 `install.sh` / `update.sh` 读取 |
 | `<前缀>_XXX` | ❌ | — | 按实例覆盖；前缀 = 实例名大写、`-` 换成 `_`。新起的实例名要写 `<前缀>_CDN` 和 `<前缀>_RECORD_NAME`，如 `CF_UP_CDN=cloudflare` |
 
@@ -190,13 +213,14 @@ cd /opt/scripts-de-moi
 
 ### 数据与备份
 
-配置：`/etc/cfst-ddns.env`（600）。每个实例的状态在 `/var/lib/cfst-ddns/<实例>/`：`pool.csv`（榜单）、`top.csv`（最近一次排名，`/pool` 用）、`state`（上次运行时间、基准、手动保留）、`history.csv`（`stats` 用）、`colo.cache`、`cfst.log`。同一个 CDN 共用的在 `/var/lib/cfst-ddns/.shared/<cdn>/`：`track.csv`（每个 IP 近 `TRACK_DAYS` 天的测量；旧版每个目标一份的 `track.csv` 会导入一次，改名为 `.imported`）、`scan.csv`（最近一次全量扫描的延迟，30 分钟内共用）。
+配置：`/etc/cfst-ddns.env`（600）。每个实例的状态在 `/var/lib/cfst-ddns/<实例>/`：`pool.csv`（榜单）、`top.csv`（最近一次排名，`/pool` 用）、`state`（上次运行时间、基准、手动保留）、`history.csv`（`stats` 用）、`colo.cache`、`cfst.log`。同一个 CDN 共用的在 `/var/lib/cfst-ddns/.shared/<cdn>/`：`track.csv`（每个 IP 近 `TRACK_DAYS` 天的测量；旧版每个目标一份的 `track.csv` 会导入一次，改名为 `.imported`）、`scan.csv`（最近一次全量扫描的延迟，30 分钟内共用）。netwatch：`/var/lib/cfst-ddns/netwatch.db` 和 `netwatch.cursor`（journal 读到哪里）。
 
 ### 日志
 
 ```bash
 journalctl -ft cfst-ddns --output cat
 journalctl -ft cfst-ddns-bot --output cat
+journalctl -t cfst-netwatch --output cat   # netwatch 的问题，同一个问题只记一次
 ```
 
 定时器每 5 分钟启动一次 `cfst-ddns@auto`；没到时间时几毫秒就退出，所以 journal 里有很短的启动 / 结束记录是正常的。
@@ -207,7 +231,7 @@ journalctl -ft cfst-ddns-bot --output cat
 ./cfst-ddns/uninstall.sh
 ```
 
-删除定时器、单元（包括 bot）和 `/opt/cfst-ddns`。配置、历史和 `cfst-ddns` 用户保留，并打印删除命令。DNS 记录停在最后一次的 IP。
+删除定时器、单元（包括 bot 和 netwatch）和 `/opt/cfst-ddns`。配置、历史、`netwatch.db` 和 `cfst-ddns` 用户保留，并打印删除命令。DNS 记录停在最后一次的 IP。
 
 ## 🧠 工作原理
 

@@ -81,6 +81,7 @@ Fill in `CF_API_TOKEN`, `CF_ZONE_ID` and `CF_RECORD_NAME`, then start one full s
 - Warns when the sing-box TUN `exclude_uid` lacks that UID (it never edits the sing-box config).
 - Installs `cfst` and the script to `/opt/cfst-ddns/`, units to `/etc/systemd/system/`.
 - Copies `cfst-ddns.env.example` to `/etc/cfst-ddns.env` on first install only.
+- Enables `cfst-ddns-netwatch.timer` (continuous observation, see below) unless `NETWATCH=0`; when `NETWATCH_PROXY` is missing from the env it appends the first sing-box `mixed` / `socks` inbound on `127.x` that no route rule targets by inbound.
 - Set `GH_PROXY=https://<your-mirror>/` if GitHub downloads are slow; `UPDATE_CFST=1` re-downloads cfst.
 
 ### With sing-box TUN
@@ -136,6 +137,24 @@ bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
 
 Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv`, cfst-ddns events per day (healthy, worse, degraded, switched, failed), and sing-box errors: mass drops (≥5 HTTP/2 streams failing in the same second, i.e. the shared xhttp/xmux connection died, with how long those streams had lived and whether the upload leg was ended by the server in the same second), xmux breaker trips and evictions, errors by outbound × type and by 10-minute bucket. Peak hours follow `TIMEZONE` from `/etc/cfst-ddns.env`, not the system time zone. The second argument may also be a sing-box log file (`.gz` works).
 
+### Continuous observation (netwatch)
+
+```bash
+python3 /opt/cfst-ddns/netwatch.py report 5
+python3 /opt/cfst-ddns/netwatch.py status
+python3 /opt/cfst-ddns/netwatch.py sql "SELECT lt(ts), kind, ob, age FROM sb_err WHERE pk(ts) ORDER BY ts DESC LIMIT 20"
+```
+
+`cfst-ddns-netwatch.timer` runs `netwatch.py collect` every minute as the `cfst-ddns` user (so its probes bypass the TUN) and stores everything in `/var/lib/cfst-ddns/netwatch.db` (SQLite, kept `NETWATCH_DAYS`). It only observes: no speed test, no DNS change, no Telegram / Sonde. Each minute it records:
+
+- direct TCP handshakes to each instance's live IP and the next `NETWATCH_ALT` IPs of its ranking (`NETWATCH_PINGS` each: failures, ≥900 ms = a retransmitted SYN, median latency);
+- two requests through the local sing-box proxy (`NETWATCH_PROXY` → `NETWATCH_URL`) and which outbound carried them;
+- sing-box's TCP connections to each live IP (`ss -ti`): count, replaced connections, retransmissions, RTT;
+- host-wide TCP retransmission rate and default-interface throughput, and whether cfst was testing at that moment (those minutes are left out of probe statistics);
+- sing-box errors (outbound, type, connection age), xmux breaker trips / evictions / new connections and uploads ended by the server, read incrementally from the journal of `NETWATCH_SB` (or a log file); the first run back-fills 3 days.
+
+`report` shows per hour (peak hours marked `*`) direct loss vs. proxy failures and HTTP/2 drops, per-colo handshake loss at peak vs. off-peak, every mass drop with the probe loss, retransmission rate and throughput of that minute, a per-day peak summary, errors by outbound × type and the 15 worst minutes. `sql` runs read-only queries; `lt(ts)` / `lh(ts)` / `ld(ts)` / `pk(ts)` give local time / hour / date / peak flag.
+
 ### Change the schedule
 
 Edit `FULL_AT`, `PEAK_HOURS`, `PEAK_EVERY` or `OFFPEAK_EVERY` in `/etc/cfst-ddns.env`; the next timer tick uses it, nothing to restart.
@@ -176,6 +195,10 @@ Settings live in `/etc/cfst-ddns.env`. The full commented list is [`cfst-ddns.en
 | `TG_NOTIFY_CHECK` | ❌ | `off` | Also send a message when a check finds the current IP healthy |
 | `TG_CMD_BOT_TOKEN` | ❌ | `TG_BOT_TOKEN` | Separate bot for commands, if the main token is read elsewhere |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | Sonde panel reporting |
+| `NETWATCH` / `NETWATCH_DAYS` | ❌ | `1` / `30` | Continuous observation on/off (applied by `update.sh`); days kept |
+| `NETWATCH_PROXY` / `NETWATCH_URL` | ❌ | detected / `https://www.gstatic.com/generate_204` | Local proxy and URL for the per-minute proxy probe; empty proxy = off |
+| `NETWATCH_SB` | ❌ | `sing-box` | sing-box systemd unit, or absolute log-file path; empty = don't read |
+| `NETWATCH_PINGS` / `NETWATCH_ALT` | ❌ | `10` / `2` | Handshakes per IP per minute; ranking alternatives probed besides the live IP |
 | `CFST_UID` | ❌ | `950` | UID of the `cfst-ddns` user, read by `install.sh` / `update.sh` |
 | `<PREFIX>_XXX` | ❌ | — | Per-instance override; prefix = name in upper case, `-` → `_`. `<PREFIX>_CDN` and `<PREFIX>_RECORD_NAME` are needed for new names, e.g. `CF_UP_CDN=cloudflare` |
 
@@ -190,13 +213,14 @@ cd /opt/scripts-de-moi
 
 ### Data & backup
 
-Config: `/etc/cfst-ddns.env` (600). Per-instance state in `/var/lib/cfst-ddns/<instance>/`: `pool.csv` (shortlist), `top.csv` (last ranking, used by `/pool`), `state` (last runs, baseline, manual hold), `history.csv` (for `stats`), `colo.cache`, `cfst.log`. Shared per CDN in `/var/lib/cfst-ddns/.shared/<cdn>/`: `track.csv` (per-IP results for `TRACK_DAYS`; an old per-target `track.csv` is imported once and renamed `.imported`) and `scan.csv` (last full-scan latencies, reused for 30 min).
+Config: `/etc/cfst-ddns.env` (600). Per-instance state in `/var/lib/cfst-ddns/<instance>/`: `pool.csv` (shortlist), `top.csv` (last ranking, used by `/pool`), `state` (last runs, baseline, manual hold), `history.csv` (for `stats`), `colo.cache`, `cfst.log`. Shared per CDN in `/var/lib/cfst-ddns/.shared/<cdn>/`: `track.csv` (per-IP results for `TRACK_DAYS`; an old per-target `track.csv` is imported once and renamed `.imported`) and `scan.csv` (last full-scan latencies, reused for 30 min). netwatch: `/var/lib/cfst-ddns/netwatch.db` plus `netwatch.cursor` (journal position).
 
 ### Logs
 
 ```bash
 journalctl -ft cfst-ddns --output cat
 journalctl -ft cfst-ddns-bot --output cat
+journalctl -t cfst-netwatch --output cat   # netwatch problems, logged once per new problem
 ```
 
 The timer starts `cfst-ddns@auto` every 5 minutes; when nothing is due it exits in milliseconds, so short start/stop lines in the journal are normal.
@@ -207,7 +231,7 @@ The timer starts `cfst-ddns@auto` every 5 minutes; when nothing is due it exits 
 ./cfst-ddns/uninstall.sh
 ```
 
-Removes the timer, units (including the bot) and `/opt/cfst-ddns`. Config, history and the `cfst-ddns` user are kept, and the delete commands are printed. The DNS record keeps its last IP.
+Removes the timers, units (including the bot and netwatch) and `/opt/cfst-ddns`. Config, history, `netwatch.db` and the `cfst-ddns` user are kept, and the delete commands are printed. The DNS record keeps its last IP.
 
 ## 🧠 How It Works
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=cfst-ddns 网络观测采集（每分钟一次）
+
+[Timer]
+# 每分钟第 20 秒：错开 cfst-ddns.timer 整 5 分钟的启动
+OnCalendar=*:*:20
+AccuracySec=1s
+Unit=cfst-ddns-netwatch.service
+
+[Install]
+WantedBy=timers.target

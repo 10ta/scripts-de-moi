@@ -131,6 +131,7 @@ Facts the code depends on but cannot show. Update this table when one is confirm
 | OCI SDK default retry | 8 attempts / 600 s | Verified with `oci` 2.189.0; traffic-bot now caps it at 3 / 60 s |
 | Performance baseline | None recorded yet | traffic-bot now logs per-provider time each round; collect a day of it |
 | cfst-ddns full scan with two targets | Must finish within `RuntimeMaxSec=30min` | Measured by owner, 2026-10-20: Cloudflare 159–189 s, CloudFront 120 s, shortlist re-test ≈ 50 s — about 5 min for both |
+| cfst-ddns netwatch on the home box | `ss -ti` run as `cfst-ddns` shows TCP info of sing-box's (root's) sockets; sing-box's xmux debug lines carry `outbound/<type>[<tag>]`; a mixed-inbound request logs `inbound connection to <host>:<port>`; journal readable via the `systemd-journal` group | Assumed from iproute2 / sing-box behaviour, not yet seen on the box — check `netwatch.py status` and the `sock` / `sb_ev` / `e2e.ob` columns after the first day |
 
 ### Known limitations
 

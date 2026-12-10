@@ -14,11 +14,12 @@
 | cdt-guard tests (no deps, no network) | `python3 -m unittest discover CDT-Management/tests` |
 | traffic-bot tests (needs bot deps) | `/opt/traffic-bot/venv/bin/python -m unittest discover traffic-bot/tests` |
 | cfst-ddns tests (offline: fake cfst, fake Cloudflare / Telegram API; no root) | `bash cfst-ddns/tests/run.sh` |
+| netwatch tests (stdlib, offline: parsers and the SQLite write path, no network) | `python3 -m unittest discover -s cfst-ddns/tests -p 'test_*.py'` |
 | couverture tests (stdlib, offline) | `python3 -m unittest discover couverture/tests` |
 | couverture data rebuild (needs Lexique383.txt, wordfreq `large_fr.msgpack.gz`, `msgpack`) | `python3 couverture/build_data.py Lexique383.txt large_fr.msgpack.gz` |
 | diskfree tests (offline: fake HOME, `/proc`, `/var`; stubbed pnpm / apt-get / journalctl) | `bash diskfree/tests/run.sh` |
 | Syntax-check shell | `bash -n brutal-cn.sh cfst-ddns/cfst-ddns.sh warp-keeper/warp-keeper.sh upsing.sh debian-init.sh diskfree/diskfree.sh */install.sh */update.sh` |
-| Syntax-check Python | `python3 -m py_compile traffic-bot/bot.py CDT-Management/cdt_guard.py couverture/couverture.py couverture/build_data.py` |
+| Syntax-check Python | `python3 -m py_compile traffic-bot/bot.py CDT-Management/cdt_guard.py couverture/couverture.py couverture/build_data.py cfst-ddns/netwatch.py` |
 | Deploy on a server | `cd /opt/scripts-de-moi && git am -3 *.patch && rm *.patch && git push && ./update.sh` |
 | Deployed vs repo versions | `./update.sh --status` |
 
@@ -29,6 +30,7 @@ No test venv? `python3 -m venv /tmp/v && /tmp/v/bin/pip install "python-telegram
 - `traffic-bot/bot.py` — the whole bot. One `get_<provider>_data()` per source returns a `Section`; `PROVIDERS` lists them; `collect_sections()` runs them in threads with `PROVIDER_TIMEOUT_SEC`; `evaluate_alerts()` dedups alerts; `sonde_report()` builds the panel payload. The env template lives inside `traffic-bot/install.sh` (`write_env`, `ensure_line`).
 - `CDT-Management/cdt_guard.py` — `check()` is the fuse logic; `rpc()` signs Aliyun RPC calls; `get_komari()` / `komari_track()` read and accumulate Komari's monthly upload; `apply_request()` takes traffic-bot's `/cdt hold|release`; `sonde_due()` throttles Sonde. `init.sh` installs and configures (`init.sh komari` for Komari only).
 - `cfst-ddns/cfst-ddns.sh` — `do_check` / `do_pool` / `do_full` are the three levels; `select_and_update` decides and writes DNS; `notify` / `sonde_report` format output; `do_use` and `run_bot` / `bot_*` are the Telegram switch. `cfst-ddns/tools/peak-report.sh` is a read-only peak-hour report (track.csv by colo, cfst-ddns journal events, sing-box errors incl. same-second HTTP/2 mass drops and xmux breaker/evict lines; journal shown in the env `TIMEZONE`), run from the repo clone and not installed; its awk must stay mawk-compatible (no `asorti`, no `{m,n}`).
+- `cfst-ddns/netwatch.py` — continuous observation (stdlib only). `collect()` runs every minute from `cfst-ddns-netwatch.timer`: `targets()` (live IP + `top.csv` alternatives) → `tcp_ping`, `e2e_once` (through `NETWATCH_PROXY`), `parse_ss` / `sock_delta`, `/proc` counters, `SbParser` over the sing-box journal (`read_journal`, cursor file) or log file; one transaction into `/var/lib/cfst-ddns/netwatch.db`. `report()` / `status()` / `sql()` open the DB read-only and register `lt` / `lh` / `ld` / `pk`.
 - `warp-keeper/warp-keeper.sh` — `cmd_check` is the self-healing ladder; `build_fragment` writes the sing-box JSON.
 - `brutal-cn.sh` — config constants at the top; embedded Python (`PY_HELPER`) builds the add/delete plan.
 - `couverture/couverture.py` — `analyse()` counts known tokens; `vcita_known()` reads a VCita export; `vocab_test()` is the one-key test (keys `.` / `,` / Backspace / `q`, pseudo-word correction, saves `~/.local/state/couverture/niveau.json`, which `main()` uses as default `--top`). `build_data.py` regenerates `rank_fr.tsv.gz`, `form2lemma.json.gz`, `pseudo.txt`. Not installed; not in `update.sh` / `uninstall.sh`.
@@ -65,6 +67,7 @@ No test venv? `python3 -m venv /tmp/v && /tmp/v/bin/pip install "python-telegram
 - cfst-ddns: `$TRACK` (schema `ts,peak,ip,lat,loss,dl,ul`) holds every measurement (`track_add`, `probe_current`); `track_smooth` rewrites `result.csv` with same-period medians (col 8 = samples) before sorting, but never for an IP unreachable / zero-speed this round. `result.csv` col 6 = the ranked speed (download or upload); in `mixed` col 6 = download, col 9 = upload, col 10 = weakest-direction score (`mix_score`). `RANK_BY=latency` compares loss (`LOSS_MARGIN`) before latency. `top.csv` (`IP,colo,lat,loss,speed,src,n,dl,ul`) is the ranking snapshot that `/pool` and `use:` read; its first line carries a timestamp that buttons must match.
 - cfst-ddns: every message and Sonde report must carry the live record's latency / loss / dl / ul (`cur_collect` in `finish`, `cur_line`, `data.current` with `*_age`), including failures that keep the current IP. Values not measured this round come from a `PROBE_SECONDS` probe or the shared history with their age; `finish` must never `die`, so the probe calls cfst directly.
 - cfst-ddns bot (`cfst-ddns.sh bot`, `cfst-ddns-bot.service`): obeys only `TG_CHAT_ID`, never shows IPs, switches via `cfst-ddns.sh use:<instance>` (same lock as tests; exit 75 = busy). A manual pick (`MANUAL_IP`/`MANUAL_UNTIL` in `state`) is kept by `select_and_update` while it still works. Failures in `use` mode are answered by the bot, not by `notify` / Sonde.
+- cfst-ddns netwatch only observes: no speed test, DNS write, Telegram or Sonde. It runs as the `cfst-ddns` user (direct probes bypass the TUN via `exclude_uid`; journal via `SupplementaryGroups=systemd-journal`) and must finish a normal round well inside 60 s (pings ≤ 20 per IP, threads joined after 50 s). `install.sh` enables its timer on every run unless `NETWATCH=0`, and appends `NETWATCH_PROXY` only when the key is absent. The journal cursor moves only after the DB commit; without a cursor (first run, invalid cursor, or a read cut off after `READ_BUDGET` s during the 3-day back-fill) it resumes from `sb_last_ts`, so events are never inserted twice.
 - cfst-ddns: tokens reach `curl` through `-K -` on stdin (`cf`, `tg_send`, `sonde_report`, `bot_api`), never on the command line; the test suite fails if a token shows up in argv. The same failure reason is sent to Telegram at most once per `FAIL_QUIET` (2 h).
 
 ## Do not
@@ -88,7 +91,7 @@ No test venv? `python3 -m venv /tmp/v && /tmp/v/bin/pip install "python-telegram
 
 ## Before you finish
 
-- [ ] All five test suites pass (cdt-guard, traffic-bot, cfst-ddns, couverture, diskfree); `bash -n` and `py_compile` are clean.
+- [ ] All test suites pass (cdt-guard, traffic-bot, cfst-ddns, netwatch, couverture, diskfree); `bash -n` and `py_compile` are clean.
 - [ ] Docs synced: changed a command, config key, default or behavior → update the tool's `README.md` **and** `README.zh-CN.md`, its `docs/MANUAL.zh-CN.md`, the env template, and this file if an invariant moved.
 - [ ] New env key → add it to the env template (`*.env.example` or `install.sh`) and the README config table.
 - [ ] Output still scrubbed (no IP / domain / URL in Telegram or Sonde).

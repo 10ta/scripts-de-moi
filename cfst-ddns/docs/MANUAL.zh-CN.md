@@ -505,6 +505,43 @@ SONDE_TOKEN=<Sonde 的 .sonde.env 里的 INGEST_TOKEN>
 
 上报内容和 Telegram 消息一样脱敏（不含 IP、域名、网址、实例 ID）；不填就不上报，上报失败只记一行日志，不影响本来的工作。每次上报都带 `data.current`：当前解析 IP 的机房、延迟、丢包、下载、上传，以及每项是多久前测的（`*_age` 秒，`null` = 本轮）；曲线里有 `lat`、`loss`、`dl`、`ul`（只画本轮测到的）和排名用的 `speed`。
 
+## 常态观测（netwatch）
+
+`update.sh` / `install.sh` 会启用 `cfst-ddns-netwatch.timer`：每分钟以 `cfst-ddns` 用户跑一次 `/opt/cfst-ddns/netwatch.py collect`，一轮约 30～40 秒，结果写进 `/var/lib/cfst-ddns/netwatch.db`（SQLite）。它只观测，不测速、不改 DNS、不发 Telegram / Sonde，和 cfst-ddns 的测速互不影响（cfst 正在测速的分钟会被标记，报告里不计入直连探测）。
+
+每分钟记下的东西：
+
+| 表 | 内容 |
+|---|---|
+| `probe` | 直连 TCP 握手 443：每个实例 `state` 里的当前 IP（`cur=1`）和 `top.csv` 前 `NETWATCH_ALT` 名备选，各 `NETWATCH_PINGS` 次，间隔 0.2 秒、超时 2 秒。`ok` 成功数，`slow` 成功但 ≥900 ms 的次数（SYN 或 SYN-ACK 丢过一次），`lat_med` 中位数 |
+| `e2e` | 经 `NETWATCH_PROXY`（本机 sing-box 的 mixed / socks 入站）请求 `NETWATCH_URL`，每轮开头和 30 秒后各一次。`ob` 是从 sing-box 日志里认出的出站 |
+| `sock` | `ss -ti` 里连到各实例当前 IP:443 的 TCP 连接（就是 sing-box 的 h2 下行这类连接）：条数，比上一轮新建 / 消失几条，这一分钟发出的段数和重传数，RTT。UDP（h3 / QUIC）看不到 |
+| `run` | 每轮一行：耗时、cfst 是否在测速（`busy`）、读了多少行 sing-box 日志，本机 TCP 重传 / 发出段数、默认网卡收发字节（都是和上一轮的差，`dt` 秒），出的问题（`note`） |
+| `sb_err` | sing-box 的 ERROR：出站、类型（`h2_internal` / `h2` / `tcp_reset` / `timeout` / `tls` / `eof` / `refused` / `unreach` / `other`）、连接已存活秒数 |
+| `sb_ev` | `breaker`（xmux 熔断）、`reset`（熔断解除）、`opened`（新建底层连接）、`evict:<原因>`（剔除）、`upend`（上行被服务端结束） |
+| `sb_min` | 每分钟每个出站新开的连接数 |
+
+sing-box 日志按 `NETWATCH_SB` 读：单元名就用 `journalctl --cursor-file` 增量读（游标在 `/var/lib/cfst-ddns/netwatch.cursor`，入库成功才前移；游标失效时从上次读到的时间接着读，不重复入库）；绝对路径就按文件偏移读，文件被轮转时从头读新文件。第一次运行补读最近 3 天：每轮最多读 200 秒，读不完就先入库、下一轮从读到的时间接着读，trace 级别的日志可能要十几分钟才补完（这期间 `status` 的问题一栏会显示补读到哪里）。错误归到哪个出站：日志行里有 `outbound/类型[标签]` 就用它，否则用连接 ID 找回这条连接 2 小时内出现过的出站（selector / urltest 这类分组不算）。
+
+```bash
+python3 /opt/cfst-ddns/netwatch.py report 5      # 最近 5 天的汇总
+python3 /opt/cfst-ddns/netwatch.py status        # 最后一轮是什么时候、各表多少行、有没有问题
+python3 /opt/cfst-ddns/netwatch.py sql "SELECT lh(ts) h, SUM(sent-ok)*100.0/SUM(sent) FROM probe WHERE cur GROUP BY h"
+journalctl -t cfst-netwatch --output cat          # 采集出的问题（同一个问题只记第一次）
+```
+
+`sql` 以只读方式打开数据库，可用 `lt(ts)`（本地时间）、`lh(ts)`（小时）、`ld(ts)`（日期）、`pk(ts)`（是否晚高峰，按 `PEAK_HOURS`）。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `NETWATCH` | `1` | `0` = 下次 `update.sh` 时停掉 timer（数据库保留） |
+| `NETWATCH_PROXY` | 安装时自动找 | 代理探测用的本机入站，如 `socks5h://127.0.0.1:7890`；留空 = 不做代理探测。`install.sh` 只在 env 里没有这一行时追加：sing-box 里第一个监听 `127.x`、没被路由规则按入站单独指定去向的 mixed / socks 入站 |
+| `NETWATCH_URL` | `https://www.gstatic.com/generate_204` | 代理探测的地址 |
+| `NETWATCH_SB` | `sing-box` | sing-box 的单元名，或日志文件绝对路径；留空 = 不读 |
+| `NETWATCH_PINGS` | `10` | 每个 IP 每分钟握手次数（1～20） |
+| `NETWATCH_ALT` | `2` | 除当前 IP 外，再探测榜单前几名（0～5） |
+| `NETWATCH_DAYS` | `30` | 保留天数 |
+
 ## 日常运维
 
 模式后面加 `:实例` 只跑这一个实例，例如 `systemctl start cfst-ddns@full:cft-down`；不加就按 `INSTANCES`（或 `TARGETS`）依次跑所有实例。
@@ -518,6 +555,7 @@ systemctl start cfst-ddns@full              # 立即全量扫描
 journalctl -ft cfst-ddns-bot --output cat   # Telegram 命令的日志
 cat /var/lib/cfst-ddns/cf-up/state          # 上次全量/巡检时间（Unix 时间戳）、当前 IP 的基准
 bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box   # 晚高峰断线排查（只读）：各机房丢包、cfst 事件、sing-box 错误
+python3 /opt/cfst-ddns/netwatch.py report 5   # 常态观测的汇总（每分钟采集，见上一节）
 ```
 
 改时间表：只改 `/etc/cfst-ddns.env` 里的 `FULL_AT` / `PEAK_HOURS` / `PEAK_EVERY` / `OFFPEAK_EVERY`，下一次触发就生效，不用重启任何东西。

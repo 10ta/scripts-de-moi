@@ -1,0 +1,26 @@
+[Unit]
+Description=cfst-ddns 网络观测采集（netwatch：直连 / 代理探测、sing-box 错误，写入 netwatch.db）
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# 由 cfst-ddns-netwatch.timer 每分钟启动一次，一轮约 30～40 秒（第一次会补读最近 3 天的 sing-box 日志，久一些）
+# 看数据：python3 /opt/cfst-ddns/netwatch.py report   看采集是否正常：python3 /opt/cfst-ddns/netwatch.py status
+Type=oneshot
+EnvironmentFile=-/etc/cfst-ddns.env
+ExecStart=/usr/bin/python3 /opt/cfst-ddns/netwatch.py collect
+SyslogIdentifier=cfst-netwatch
+TimeoutStartSec=10min
+Nice=5
+
+# 和测速一样以 cfst-ddns 用户运行：sing-box TUN 的 exclude_uid 放行它，直连探测不经过代理；
+# 读 sing-box 的 journal 靠 systemd-journal 组；只能写 /var/lib/cfst-ddns
+User=cfst-ddns
+Group=cfst-ddns
+SupplementaryGroups=systemd-journal
+StateDirectory=cfst-ddns
+WorkingDirectory=/var/lib/cfst-ddns
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
