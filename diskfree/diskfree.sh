@@ -80,6 +80,7 @@ scan_vscode() {
     [[ $c =~ ^[0-9a-f]{40}$ ]] && ! grep -qx "$c" <<<"$keep" && add "$f"
   done
   R_DESC="${R_DESC/旧服务端/旧服务端 $n 个}"
+  R_HOW="删除以上旧版本，lru.json 只留还在的版本"
   total
 }
 act_vscode() {
