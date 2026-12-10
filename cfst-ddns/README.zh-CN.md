@@ -134,7 +134,7 @@ systemctl enable --now cfst-ddns-bot
 bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
 ```
 
-只读。汇总最近 5 天晚高峰：各机房的延迟 / 丢包 / 速度（来自 `track.csv`）、cfst-ddns 每天的健康 / 变差 / 降级 / 切换 / 失败次数，以及 sing-box 的错误：集体断线（同一秒 ≥5 条 HTTP/2 流一起断，即复用的 xhttp/xmux 底层连接坏了）、xmux 熔断和剔除、按出站 × 类型和 10 分钟分桶的错误数。晚高峰按 `/etc/cfst-ddns.env` 的 `TIMEZONE` 算，不看系统时区。第二个参数也可以是 sing-box 的日志文件（支持 `.gz`）。
+只读。汇总最近 5 天晚高峰：各机房的延迟 / 丢包 / 速度（来自 `track.csv`）、cfst-ddns 每天的健康 / 变差 / 降级 / 切换 / 失败次数，以及 sing-box 的错误：集体断线（同一秒 ≥5 条 HTTP/2 流一起断，即复用的 xhttp/xmux 底层连接坏了；附这些流已存活多久、同一秒上行是否也被服务端结束）、xmux 熔断和剔除、按出站 × 类型和 10 分钟分桶的错误数。晚高峰按 `/etc/cfst-ddns.env` 的 `TIMEZONE` 算，不看系统时区。第二个参数也可以是 sing-box 的日志文件（支持 `.gz`）。
 
 ### 改时间表
 
