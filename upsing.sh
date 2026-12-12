@@ -5,6 +5,7 @@
 #   bash upsing.sh ut        同上，但装 10ta/sing-box-ut（带 XHTTP 拆分上下行的版本，仅 amd64 / arm64）
 #   bash upsing.sh link      把本脚本装成快捷命令 upsing：以后直接 upsing / upsing ut
 #   FORCE=1 bash upsing.sh   版本相同也重新安装（可与 ut 一起用）
+#   GITHUB_TOKEN=… bash upsing.sh   用 token 请求 API（限额 60 → 5000 次/小时；token 不进命令行）
 #
 # 只装程序、不改配置。装了新版本才会重启 sing-box（所有连接会断开一下）。日志：/var/log/upsing.log
 set -uo pipefail
@@ -35,18 +36,52 @@ case "$(uname -m)" in
     *)             echo "[错误] 不支持的架构: $(uname -m)"; exit 1 ;;
 esac
 
-WORK=$(mktemp -d)
+# 临时目录：/tmp 常是小 tmpfs，满了 curl 只会报 (23) 写入失败；挑第一个还有 100 MB 的目录
+WORK=""
+for d in "${TMPDIR:-/tmp}" /var/tmp /root; do
+    [[ -d "$d" && -w "$d" ]] || continue
+    avail=$(df -Pk "$d" 2>/dev/null | awk 'NR==2{print $4}')
+    (( ${avail:-0} >= 102400 )) || continue
+    WORK=$(mktemp -d -p "$d" upsing.XXXXXX) && break
+done
+[[ -n "$WORK" ]] || { echo "[错误] /tmp、/var/tmp、/root 都不足 100 MB 可用空间：df -h 看看，或先跑 diskfree"; exit 1; }
 trap 'rm -rf "$WORK"' EXIT
+
+# 用法：fetch <输出文件> <超时秒> <URL>；设置 HTTP_CODE，失败时 FETCH_ERR 写明原因
+fetch() {
+    local out="$1" max="$2" url="$3" rc
+    FETCH_ERR=""
+    if [[ -n "${GITHUB_TOKEN:-}" && "$url" == https://api.github.com/* ]]; then
+        HTTP_CODE=$(printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" \
+            | curl -sSL -m "$max" -K - -D "$WORK/headers" -o "$out" -w "%{http_code}" "$url")
+    else
+        HTTP_CODE=$(curl -sSL -m "$max" -D "$WORK/headers" -o "$out" -w "%{http_code}" "$url")
+    fi
+    rc=$?
+    case $rc in
+        0)  ;;
+        23) FETCH_ERR="写不进临时文件（磁盘满？）：$(df -h "$WORK" | awk 'NR==2{print $6" 剩 "$4}')" ;;
+        28) FETCH_ERR="超时（${max} 秒）" ;;
+        6|7|35) FETCH_ERR="连不上 GitHub（curl 退出码 ${rc}，DNS / 网络 / 代理）" ;;
+        *)  FETCH_ERR="curl 退出码 ${rc}" ;;
+    esac
+    [[ -z "$FETCH_ERR" && "$HTTP_CODE" != 200 ]] && FETCH_ERR="HTTP ${HTTP_CODE}"
+    if [[ "$HTTP_CODE" == 403 || "$HTTP_CODE" == 429 ]] && grep -qi '^x-ratelimit-remaining: *0' "$WORK/headers" 2>/dev/null; then
+        local reset
+        reset=$(grep -i '^x-ratelimit-reset:' "$WORK/headers" | tr -dc '0-9')
+        FETCH_ERR+="：API 限额用完，$(date -d "@${reset:-0}" '+%H:%M') 恢复（或设 GITHUB_TOKEN）"
+    fi
+    [[ -z "$FETCH_ERR" ]]
+}
 
 : > "$LOG"
 log "===== $(date '+%Y-%m-%d %H:%M:%S') 开始执行 ====="
 log "架构: $(uname -m) -> ${ARCH}，来源: ${REPO}"
 
 log "[1/4] 请求 GitHub releases 列表..."
-HTTP_CODE=$(curl -sSL -m 30 -o "$WORK/releases.json" -w "%{http_code}" "https://api.github.com/repos/${REPO}/releases?per_page=5") || HTTP_CODE=000
-if [[ "$HTTP_CODE" != "200" ]]; then
-    head -c 500 "$WORK/releases.json" 2>/dev/null | tee -a "$LOG"; echo
-    fail "GitHub API 请求失败（HTTP ${HTTP_CODE}；未登录时每小时限 60 次）"
+if ! fetch "$WORK/releases.json" 30 "https://api.github.com/repos/${REPO}/releases?per_page=5"; then
+    [[ "$HTTP_CODE" =~ ^[45] ]] && { head -c 300 "$WORK/releases.json" 2>/dev/null | tee -a "$LOG"; echo; }
+    fail "GitHub API 请求失败：${FETCH_ERR}"
 fi
 
 TAG=$(grep -m1 '"tag_name":' "$WORK/releases.json" | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
@@ -64,8 +99,10 @@ fi
 DEB_NAME="sing-box_${VERSION}_${ARCH}.deb"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${DEB_NAME}"
 log "[3/4] 下载 ${DEB_NAME}"
-DL_HTTP_CODE=$(curl -sSL -m 300 -o "$WORK/${DEB_NAME}" -w "%{http_code}" "${DOWNLOAD_URL}") || DL_HTTP_CODE=000
-[[ "$DL_HTTP_CODE" == "200" ]] || fail "下载失败（HTTP ${DL_HTTP_CODE}），这个版本可能没有 ${ARCH} 的 .deb 包"
+if ! fetch "$WORK/${DEB_NAME}" 300 "${DOWNLOAD_URL}"; then
+    [[ "$HTTP_CODE" == 404 ]] && FETCH_ERR+="，这个版本没有 ${ARCH} 的 .deb 包"
+    fail "下载失败：${FETCH_ERR}"
+fi
 log "下载完成，$(wc -c < "$WORK/${DEB_NAME}") 字节"
 
 log "[4/4] 安装"

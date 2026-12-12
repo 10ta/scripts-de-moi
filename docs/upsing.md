@@ -79,7 +79,8 @@ cat /var/log/upsing.log
 - The first release in the list may be an **alpha or beta** pre-release.
 - sing-box-ut publishes `.deb` files for `amd64` and `arm64` only; on `armv7`, `ut` fails at the download step.
 - Only the program is installed. Your config stays in `/etc/sing-box/config.json`; enabling the service is up to you.
-- Unauthenticated GitHub API calls are limited to 60 per hour per IP.
+- Unauthenticated GitHub API calls are limited to 60 per hour per IP; when that is the cause, the error says so and shows the reset time. `GITHUB_TOKEN=<token> bash /tmp/upsing.sh` raises it to 5000 (the token goes to curl on stdin, not on the command line).
+- Downloads go to the first of `$TMPDIR` (default `/tmp`), `/var/tmp`, `/root` with 100 MB free, so a full tmpfs `/tmp` no longer breaks the run. Other curl failures (disk full, timeout, no connection) are reported as such instead of as `HTTP 000`.
 - There is no checksum check beyond HTTPS from GitHub.
 
 ## 📄 License

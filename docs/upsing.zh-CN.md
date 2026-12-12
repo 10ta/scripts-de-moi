@@ -79,7 +79,8 @@ cat /var/log/upsing.log
 - 列表里的第一个版本可能是 **alpha 或 beta** 预发布版。
 - sing-box-ut 只发布 `amd64` 和 `arm64` 的 `.deb`；在 `armv7` 上 `ut` 会在下载步骤失败。
 - 只安装程序。配置仍在 `/etc/sing-box/config.json`，服务由你自己启用。
-- 未登录的 GitHub API 每个 IP 每小时限 60 次。
+- 未登录的 GitHub API 每个 IP 每小时限 60 次；真是限额时，报错会写明并给出恢复时间。`GITHUB_TOKEN=<token> bash /tmp/upsing.sh` 可提到 5000 次（token 经 stdin 交给 curl，不进命令行）。
+- 下载放在 `$TMPDIR`（默认 `/tmp`）、`/var/tmp`、`/root` 中第一个剩 100 MB 的目录，tmpfs 的 `/tmp` 满了也不影响。其他 curl 失败（磁盘满、超时、连不上）照实报告，不再显示成 `HTTP 000`。
 - 除了从 GitHub 走 HTTPS 下载，没有额外的校验和检查。
 
 ## 📄 许可
