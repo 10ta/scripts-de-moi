@@ -23,12 +23,8 @@ def load_env(path: str) -> dict:
     return env
 
 
-def t(sec: int, fmt: str, fallback: str) -> str:
-    return f'<tg-time unix="{int(time.time()) + sec}" format="{fmt}">{fallback}</tg-time>'
-
-
-D, H = 86400, 3600
 R = ' align="right"'
+NOW = time.strftime("%m-%d %H:%M %Z")
 
 
 def row(name, used, pct, reset, hot=False):
@@ -55,31 +51,63 @@ def table(first_rows):
     return "<table striped compact>" + HEAD + "".join(rows) + "</table>"
 
 
-def details(cdt_open=False, d1_open=False, cdt_sum="剩 143 GB · 日均可用 5.7 GB", d1_write="2,208"):
-    o = lambda x: "<details open>" if x else "<details>"
+# 展开后的统一版式：① 键值表（左名右值，无表头）→ ② 需要时一张明细表（有表头）→ ③ 灰色小字说明
+def kv(*pairs):
+    return "<table compact>" + "".join(f"<tr><td>{k}</td><td{R}>{v}</td></tr>" for k, v in pairs) + "</table>"
+
+
+def grid(head, *rows):
+    th = "".join(f"<th>{h}</th>" if i == 0 else f"<th{R}>{h}</th>" for i, h in enumerate(head))
+    tr = "".join("<tr>" + "".join(f"<td>{c}</td>" if i == 0 else f"<td{R}>{c}</td>" for i, c in enumerate(r))
+                 + "</tr>" for r in rows)
+    return f"<table compact>{th and '<tr>' + th + '</tr>'}{tr}</table>"
+
+
+def block(icon, name, summary, *body, note="", opened=False):
+    tag = "<details open>" if opened else "<details>"
+    return (f"{tag}<summary>{icon} <b>{name}</b> · {summary}</summary>" + "".join(body)
+            + (f"<footer>{note}</footer>" if note else "") + "</details>")
+
+
+def details(hot=False):
+    if hot:
+        cdt = ("剩 14.4 GB · 距熔断 <b>4.4 GB</b>",
+               kv(("熔断线", "190 GB · 关机"), ("距熔断", "<b>4.4 GB</b>"), ("日均可用", "0.2 GB"),
+                  ("当前速率", "0.9 GB/h"), ("本月应付", "1.62 / 2 USD"), ("重置", "01-01 00:00 · 18天后")))
+        d1w = "83K"
+    else:
+        cdt = ("剩 143 GB · 日均可用 5.7 GB",
+               kv(("熔断线", "160 GB · 关机"), ("距熔断", "103 GB"), ("日均可用", "5.7 GB"),
+                  ("当前速率", "0.18 GB/h"), ("本月应付", "0.35 / 2 USD"), ("重置", "01-01 00:00 · 18天后")))
+        d1w = "2,208"
     return "".join([
-        f"{o(cdt_open)}<summary>🛡 <b>阿里云 CDT</b> · {cdt_sum}</summary>"
-        f"<p>熔断线 160 GB（关机）· 距熔断 103 GB<br>launch-advisor · Running · 有公网 IP · 速率 0.18 GB/h"
-        f"<br>本月应付 0.35 / 熔断 2 USD（账单延迟几小时）<br>🔄 {t(18 * D, 'r', '18天后')}重置</p></details>",
-        f"<details><summary>🖥 <b>BWH</b> · 剩 1643 GB · 日均可用 117 GB</summary>"
-        f"<p>🔄 {t(14 * D, 'r', '14天后')}重置（{t(14 * D, 'DT', '12月27日 07:52')}）</p></details>",
-        "<details><summary>🌐 <b>CloudFront</b> · 2 个分发 · 预计月底 114 GB / 1.18M 次</summary>"
-        f"<p>日均可用 54.2 GB / 527.4K 次 · 🔄 {t(18 * D, 'r', '18天后')}</p></details>",
-        "<details><summary>⚡ <b>Workers &amp; Pages</b> · 今日 1,214 · 账期 13.1K</summary>"
-        f"<table compact><tr><th>Worker</th><th{R}>24h 调用</th><th{R}>CPU P90</th></tr>"
-        f"<tr><td>sabonner</td><td{R}>1,466</td><td{R}>2 ms</td></tr>"
-        f"<tr><td>sonde</td><td{R}>593</td><td{R}>3.8 ms</td></tr></table>"
-        "<p>上限 10 ms/次 · Workers 888 + Pages 326 · 🔄 16小时后</p></details>",
-        f"{o(d1_open)}<summary>🗄 <b>D1</b> · 3 个库 · 读 27.1K · 写 {d1_write}</summary>"
-        f"<table compact><tr><th>库</th><th{R}>读</th><th{R}>写</th><th{R}>大小</th></tr>"
-        f"<tr><td>sabonner</td><td{R}>14.8K</td><td{R}>105</td><td{R}>180 KB</td></tr>"
-        f"<tr><td>sonde</td><td{R}>9,893</td><td{R}>2,103</td><td{R}>1.0 MB</td></tr>"
-        f"<tr><td>passeur</td><td{R}>2,422</td><td{R}>0</td><td{R}>172 KB</td></tr></table>"
-        "<p>超额当天查询报错，不扣费</p></details>",
-        "<details><summary>📈 <b>CDN</b> · 本月 838.2K 次 · 9.95 GB</summary>"
-        "<p>今日 27.6K 次 · 130.84 MB · 免费计划无上限</p></details>",
-        "<details><summary>🔴 <b>Oracle</b> · 剩 9.88 TB</summary>"
-        "<p>出站日均可用 548.72 GB · 🔄 18天后</p></details>",
+        block("🛡", "阿里云 CDT", cdt[0], cdt[1],
+              grid(("实例", "状态", "公网"), ("launch-advisor", "Running", "有")),
+              note="账单延迟几小时", opened=hot),
+        block("🖥", "BWH", "剩 1643 GB · 日均可用 117 GB",
+              kv(("已用", "357 GB / 2000 GB"), ("剩余", "1643 GB"), ("日均可用", "117 GB"),
+                 ("重置", "12-27 07:52 · 14天后"))),
+        block("🌐", "CloudFront", "预计月底 114 GB / 1.18M 次",
+              kv(("流量", "48.9 GB / 1024 GB"), ("请求", "507.2K / 10M"), ("日均可用", "54.2 GB · 527.4K 次"),
+                 ("预计月底", "114 GB · 1.18M 次"), ("重置", "01-01 00:00 · 18天后")),
+              note="2 个分发"),
+        block("⚡", "Workers &amp; Pages", "今日 1,214 · 账期 13.1K",
+              kv(("今日请求", "1,214 / 100K"), ("其中", "Workers 888 · Pages 326"), ("账期", "12-08 – 01-08 · 13.1K"),
+                 ("重置", "16小时后")),
+              grid(("Worker", "24h 调用", "CPU P90"), ("sabonner", "1,466", "2 ms"), ("sonde", "593", "3.8 ms")),
+              note="CPU 上限 10 ms/次"),
+        block("🗄", "D1", f"3 个库 · 读 27.1K · 写 {d1w}",
+              kv(("读取行", "27.1K / 5M"), ("写入行", f"<b>{d1w}</b> / 100K" if hot else f"{d1w} / 100K"),
+                 ("存储", "1.4 MB / 5 GB"), ("重置", "16小时后")),
+              grid(("库", "读", "写", "大小"), ("sabonner", "14.8K", "105", "180 KB"),
+                   ("sonde", "9,893", "2,103" if not hot else "81K", "1.0 MB"), ("passeur", "2,422", "0", "172 KB")),
+              note="超额当天查询报错，不扣费", opened=hot),
+        block("📈", "CDN", "本月 838.2K 次 · 9.95 GB",
+              kv(("本月", "838.2K 次 · 9.95 GB"), ("今日", "27.6K 次 · 130.84 MB")),
+              note="免费计划无上限，仅供参考"),
+        block("🔴", "Oracle", "剩 9.88 TB",
+              kv(("出站", "123 GB / 10 TB"), ("日均可用", "548.72 GB"), ("重置", "01-01 00:00 · 18天后")),
+              note="ap-seoul-1"),
     ])
 
 
@@ -87,7 +115,8 @@ FOOT = "<footer>无资源：Lightsail · R2 · 每 24 小时播报 · 告警线 
 
 NORMAL = "".join([
     "<h3>📊 定时播报</h3>",
-    f"<p>✅ <b>全部正常</b> · 最高 阿里云 CDT <b>28.7%</b> · {t(0, 'wDT', '现在')}</p>",
+    f"<footer>{NOW}</footer>",
+    "<p>✅ <b>全部正常</b> · 最高 阿里云 CDT <b>28.7%</b></p>",
     table([row("阿里云 CDT", "57.4 GB / 200 GB", "28.7%", "18天"), row("D1 写入", "2.2K / 100K", "2.2%", "16时")]),
     "<p>💰 本月账单 · AWS <b>$0.00</b> / 线 $1 · 阿里云 <b>0.35</b> / 熔断 2 USD</p>",
     "<p>🛡 CDT 守护中 · 距熔断 <b>103 GB</b> · 实例 Running</p>",
@@ -96,14 +125,14 @@ NORMAL = "".join([
 
 HOT = "".join([
     "<h3>🔥 定时播报 · 2 项需要关注</h3>",
-    f"<p>{t(0, 'wDT', '现在')}</p>",
-    "<blockquote><b>阿里云 CDT 96.1%</b> · 距熔断 2.2 GB，今晚可能关机"
+    f"<footer>{NOW}</footer>",
+    "<blockquote><b>阿里云 CDT 92.8%</b> · 距熔断 4.4 GB，按当前速率约 5 小时后关机"
     "<br><b>D1 写入 83.0%</b> · 16 小时后重置</blockquote>",
-    table([row("阿里云 CDT", "192.2 GB / 200 GB", "96.1%", "18天", hot=True),
+    table([row("阿里云 CDT", "185.6 GB / 200 GB", "92.8%", "18天", hot=True),
            row("D1 写入", "83K / 100K", "83.0%", "16时", hot=True)]),
     "<p>💰 本月账单 · AWS <b>$0.00</b> / 线 $1 · 阿里云 <b>1.62</b> / 熔断 2 USD</p>",
-    "<p>🛡 CDT 守护中 · 距熔断 <b>2.2 GB</b> · 实例 Running</p>",
-    "<hr/>", details(cdt_open=True, d1_open=True, cdt_sum="剩 7.8 GB · 日均可用 0.1 GB", d1_write="83K"), FOOT,
+    "<p>🛡 CDT 守护中 · 距熔断 <b>4.4 GB</b> · 实例 Running</p>",
+    "<hr/>", details(hot=True), FOOT,
 ])
 
 
