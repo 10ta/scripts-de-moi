@@ -43,15 +43,16 @@ HEAD = f"<tr><th>额度</th><th{R}>已用 / 总量</th><th{R}>占比</th><th{R}>
 
 def table(first_rows):
     rest = [
-        row("BWH 流量", "357 / 2000 GB", "17.8%", "14天"),
+        row("BWH 流量", "357 GB / 2000 GB", "17.8%", "14天"),
         row("CF 请求", "507K / 10M", "5.1%", "18天"),
-        row("CF 流量", "48.9 / 1024 GB", "4.8%", "18天"),
+        row("CF 流量", "48.9 GB / 1024 GB", "4.8%", "18天"),
         row("Workers", "1.2K / 100K", "1.2%", "16时"),
         row("Oracle 出站", "123 GB / 10 TB", "1.2%", "18天"),
         row("D1 读取", "27.1K / 5M", "0.5%", "16时"),
         row("D1 存储", "1.4 MB / 5 GB", "0.0%", "—"),
     ]
-    return "<table striped compact>" + HEAD + "".join(first_rows + rest) + "</table>"
+    rows = sorted(first_rows + rest, key=lambda r: -float(r.split("%")[0].rsplit(">", 1)[1]))  # 按占比从高到低
+    return "<table striped compact>" + HEAD + "".join(rows) + "</table>"
 
 
 def details(cdt_open=False, d1_open=False, cdt_sum="剩 143 GB · 日均可用 5.7 GB", d1_write="2,208"):
@@ -87,7 +88,7 @@ FOOT = "<footer>无资源：Lightsail · R2 · 每 24 小时播报 · 告警线 
 NORMAL = "".join([
     "<h3>📊 定时播报</h3>",
     f"<p>✅ <b>全部正常</b> · 最高 阿里云 CDT <b>28.7%</b> · {t(0, 'wDT', '现在')}</p>",
-    table([row("阿里云 CDT", "57.4 / 200 GB", "28.7%", "18天"), row("D1 写入", "2.2K / 100K", "2.2%", "16时")]),
+    table([row("阿里云 CDT", "57.4 GB / 200 GB", "28.7%", "18天"), row("D1 写入", "2.2K / 100K", "2.2%", "16时")]),
     "<p>💰 本月账单 · AWS <b>$0.00</b> / 线 $1 · 阿里云 <b>0.35</b> / 熔断 2 USD</p>",
     "<p>🛡 CDT 守护中 · 距熔断 <b>103 GB</b> · 实例 Running</p>",
     "<hr/>", details(), FOOT,
@@ -98,7 +99,7 @@ HOT = "".join([
     f"<p>{t(0, 'wDT', '现在')}</p>",
     "<blockquote><b>阿里云 CDT 96.1%</b> · 距熔断 2.2 GB，今晚可能关机"
     "<br><b>D1 写入 83.0%</b> · 16 小时后重置</blockquote>",
-    table([row("阿里云 CDT", "192.2 / 200 GB", "96.1%", "18天", hot=True),
+    table([row("阿里云 CDT", "192.2 GB / 200 GB", "96.1%", "18天", hot=True),
            row("D1 写入", "83K / 100K", "83.0%", "16时", hot=True)]),
     "<p>💰 本月账单 · AWS <b>$0.00</b> / 线 $1 · 阿里云 <b>1.62</b> / 熔断 2 USD</p>",
     "<p>🛡 CDT 守护中 · 距熔断 <b>2.2 GB</b> · 实例 Running</p>",
