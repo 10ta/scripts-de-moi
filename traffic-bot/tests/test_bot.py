@@ -142,5 +142,61 @@ class SondeTest(unittest.TestCase):
         self.assertEqual(card["notes"], ["host ***"])
 
 
+class RichReportTest(unittest.TestCase):
+    def sections(self, pct):
+        from datetime import datetime, timedelta, timezone
+        reset = datetime.now(timezone.utc) + timedelta(days=3)
+        m = bot.Metric("bwh", "BWH 流量", pct, "p", "x", table=f"{pct * 20:.0f}GB / 2000GB", short="BWH 流量", reset=reset)
+        ok = bot.Section("x", [m], name="BWH", rich=[bot.Rich("🖥", "BWH", "剩 1GB", kv=[("已用", "1GB")])])
+        bad = bot.Section("<b>Oracle</b>\n❌ 查询失败：连不上 10.1.2.3 / api.example.com", name="Oracle Cloud")
+        empty = bot.Section("x", empty=True, name="Lightsail")
+        return [ok, bad, empty]
+
+    def test_hot_metric_is_marked_and_opened(self):
+        doc = bot.build_rich(self.sections(96), "🔔 定时播报")
+        self.assertIn("2 项需要关注", doc)  # 越线一项 + 查询失败一项
+        self.assertIn("<mark><b>96.0%</b></mark>", doc)
+        self.assertIn("<details open><summary>🖥 <b>BWH</b>", doc)
+        self.assertIn("1920 GB / 2000 GB", doc)  # 数字和单位之间有空格
+        self.assertIn("无资源：Lightsail", doc)
+
+    def test_quiet_report_has_no_highlight(self):
+        doc = bot.build_rich(self.sections(10)[:1], "🔔 定时播报")
+        self.assertIn("✅ <b>全部正常</b>", doc)
+        self.assertNotIn("<mark>", doc)
+        self.assertNotIn("<details open>", doc)
+
+    def fake_bot(self, fail=False):
+        b = mock.MagicMock()
+        b.do_api_request = mock.AsyncMock(side_effect=bot.BadRequest("unsupported") if fail else None)
+        b.send_message = mock.AsyncMock()
+        return b
+
+    def test_rich_is_scrubbed(self):
+        b = self.fake_bot()
+        with mock.patch.object(bot, "REPORT_STYLE", "rich"):
+            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "classic"))
+        endpoint, = b.do_api_request.call_args.args
+        doc = b.do_api_request.call_args.kwargs["api_kwargs"]["rich_message"]["html"]
+        self.assertEqual(endpoint, "sendRichMessage")
+        self.assertNotIn("10.1.2.3", doc)
+        self.assertNotIn("example.com", doc)
+        self.assertRegex(doc, r"\d\d-\d\d \d\d:\d\d")  # 时间只到分钟，不会被 IPv6 规则误伤
+        b.send_message.assert_not_called()
+
+    def test_falls_back_to_classic(self):
+        b = self.fake_bot(fail=True)
+        with mock.patch.object(bot, "REPORT_STYLE", "rich"):
+            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "<b>classic</b>"))
+        self.assertEqual(b.send_message.call_args.kwargs["text"], "<b>classic</b>")
+
+    def test_classic_style_skips_rich(self):
+        b = self.fake_bot()
+        with mock.patch.object(bot, "REPORT_STYLE", "classic"):
+            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "<b>classic</b>"))
+        b.do_api_request.assert_not_called()
+        b.send_message.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -129,6 +129,7 @@ bash diskfree/tests/run.sh
 | Cloudflare API 限额 | GraphQL 300 次 / 5 分钟，REST 1200 次 / 5 分钟 | 凭记忆，未核实；traffic-bot 每 10 分钟约 10–15 次 GraphQL |
 | AWS CloudWatch 免费 API 次数 | 100 万次 / 月 | 来自代码注释，未核实；traffic-bot 每月约 1.6 万次 |
 | OCI SDK 默认重试 | 8 次 / 600 秒 | 已用 `oci` 2.189.0 核实；traffic-bot 现在限制为 3 次 / 60 秒 |
+| Telegram rich message（`sendRichMessage`，Bot API 10.1） | traffic-bot 的播报用它发；表格、`<details>`、`<mark>`、`<footer>` 在 owner 的桌面客户端上正常显示 | owner 2026-12-14 用 `traffic-bot/tools/rich-sample.py` 确认。手机客户端没看过；`<tg-time>` 显示成红色英文，所以不用 |
 | 性能基线 | 还没有记录 | traffic-bot 现在每轮记录各来源耗时；收集一天的数据 |
 | cfst-ddns 两个目标的全量扫描 | 必须在 `RuntimeMaxSec=30min` 内跑完 | 仓库主人实测，2026-10-20：Cloudflare 159–189 秒、CloudFront 120 秒、复测榜单约 50 秒，两个目标合计约 5 分钟 |
 | 家里那台机器上的 cfst-ddns netwatch | 以 `cfst-ddns` 用户运行的 `ss -ti` 能看到 sing-box（root）连接的 TCP 信息；sing-box 的 xmux 调试行带 `outbound/类型[标签]`；mixed 入站的请求会记 `inbound connection to 主机:端口`；靠 `systemd-journal` 组能读 journal | 按 iproute2 / sing-box 的行为推断，还没在那台机器上见到——第一天后看 `netwatch.py status` 和 `sock` / `sb_ev` / `e2e.ob` 有没有数据 |

@@ -108,6 +108,8 @@ REPORT_INTERVAL_HOURS="24"
 ALERT_THRESHOLDS="80,95"
 # 多久检查一次是否越线（分钟）
 ALERT_CHECK_MINUTES="10"
+# 播报样式：rich = 额度总表 + 每个来源一个折叠块（Telegram rich message）；classic = 旧版长消息。rich 发不出去时自动改发 classic
+REPORT_STYLE="rich"
 
 # 以下为可选项，取消注释即可覆盖默认值
 #REPORT_TZ="America/Los_Angeles"
@@ -244,6 +246,7 @@ if [[ -f "$ENV_FILE" ]]; then
   ensure_line REPORT_INTERVAL_HOURS "2"
   ensure_line ALERT_THRESHOLDS "80,95"
   ensure_line ALERT_CHECK_MINUTES "10"
+  ensure_line REPORT_STYLE "rich"
   ensure_line CLOUDFLARE_BILLING_DAY "8"
   ensure_line OCI_IDLE_CHECK "0"
   ensure_line AWS_BILL "1"

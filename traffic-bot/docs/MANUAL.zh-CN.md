@@ -327,6 +327,16 @@ sudo bash install.sh
 - 周期（天 / 月）切换后，告警记录自动清零。
 - 告警记录保存在 `/var/lib/traffic-bot/alerts.json`，重启 bot 不会重复告警。
 
+**播报的样子**（`REPORT_STYLE=rich`，默认）
+
+- 标题下是灰色的时间，然后一行结论：「✅ 全部正常 · 最高 X%」，或者一个引用块，列出越线的项、闲置 / 状态过期提醒和查询失败的来源。
+- 额度总表：所有有额度的项按占比从高到低排，列出「已用 / 总量 · 占比 · 距重置」。越线的行名加粗、占比高亮。
+- 总表下面是本月账单（AWS、阿里云）和 CDT 守护状态。
+- 分隔线下面每个来源一个折叠块，摘要行带关键数字；点开是键值表、明细表（各 Worker、各数据库、各实例）和灰色说明。有问题的来源默认展开、排在前面。
+- 页脚：没有资源的来源（如 Lightsail、R2）、播报间隔和告警线。
+- `/cf`、`/cdt` 这类单项查询用同一版式，只含那一个来源。
+- 发送失败（例如 Telegram 不接受 rich message）时自动改发旧版长消息；日志里会有 `rich 消息发送失败，改用 classic`。
+
 ---
 
 ## 配置项
@@ -345,6 +355,7 @@ sudo bash install.sh
 | `ALERT_THRESHOLDS` | `80,95` | 告警档位（%） |
 | `ALERT_CHECK_MINUTES` | `10` | 告警检查频率（分钟） |
 | `REPORT_TZ` | `America/New_York` | 播报里显示时间用的时区 |
+| `REPORT_STYLE` | `rich` | 播报样式，见下面「播报的样子」；`classic` 是旧版长消息 |
 
 **各平台**
 
@@ -428,7 +439,7 @@ sudo nano /etc/traffic-bot.env                  # 改配置（改完 restart）
 
 **改了播报间隔没有生效**
 
-底部那行“⏱ 播报间隔 …”显示的是 bot 实际读到的值。检查 `sudo grep -n REPORT_INTERVAL /etc/traffic-bot.env`：
+页脚的「每 N 小时播报 · 告警线 …」（classic 样式是底部那行“⏱ 播报间隔 …”）显示的是 bot 实际读到的值。检查 `sudo grep -n REPORT_INTERVAL /etc/traffic-bot.env`：
 
 - 改错文件：改的是 install.sh 里的模板，而不是 `/etc/traffic-bot.env`。
 - 有重复行：同一个变量出现两次，以最后一行为准。

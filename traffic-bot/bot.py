@@ -21,6 +21,7 @@ import math
 import os
 import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -31,7 +32,7 @@ import requests
 from botocore.config import Config
 from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 # ---------------------------------------------------------------- 配置
@@ -99,6 +100,9 @@ SONDE_TOKEN = os.getenv("SONDE_TOKEN", "")  # CDT 免费额度按北京时间自
 # 定时播报间隔（小时，0 = 关闭）
 REPORT_INTERVAL_SEC = int(float(os.getenv("REPORT_INTERVAL_HOURS", "2")) * 3600)
 REPORT_TZ = ZoneInfo(os.getenv("REPORT_TZ", "America/New_York"))  # 仅用于显示时间
+# 报告样式：rich = Telegram rich message（总表 + 折叠块，Bot API 10.1+）；classic = 旧的 HTML 长消息。
+# rich 发送失败（客户端 / 接口不支持）时自动退回 classic。告警推送始终是 classic
+REPORT_STYLE = os.getenv("REPORT_STYLE", "rich").strip().lower()
 
 # 告警：已用比例首次越过某个阈值时立刻推送；每个周期（天/月）每个阈值只推一次
 ALERT_THRESHOLDS = sorted({float(x) for x in os.getenv("ALERT_THRESHOLDS", "80,95").split(",") if x.strip()})
@@ -114,6 +118,8 @@ ALLOWED_CHAT_IDS = {
     int(x) for x in os.getenv("ALLOWED_CHAT_IDS", "").replace(" ", "").split(",") if x
 }
 
+# rich 消息走 do_api_request；editMessageText 在 PTB 里有同名方法会提示「请用 Bot.editMessageText」，但那个方法还不支持 rich_message
+warnings.filterwarnings("ignore", message=r".*instead of 'Bot\.do_api_request")
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # httpx 的日志会带上 bot token
 logger = logging.getLogger("traffic-bot")
@@ -139,6 +145,28 @@ class Metric:
     limit: float = 0     # 额度的数值（和 unit 一起把百分比换算回用量）
     unit: str = ""       # GB / B / 次 / 行 / USD
     notify: bool = True  # False：只在报告和面板上显示，不按 80% / 95% 阈值推送告警（如 CPU P90 这种会在上限附近来回波动的即时值）
+    # 以下三项给 rich 报告的总表：table 非空才进表（「57.4GB / 200GB」），short 是表里的短名，reset 是下次重置时刻
+    table: str = ""
+    short: str = ""
+    reset: datetime = None
+
+
+@dataclass
+class Rich:
+    """rich 报告里的一个来源：折叠块（摘要 → 键值表 → 明细表 → 补充段落 → 灰色说明），
+    外加放到总表下面的行（top）和账单行里的片段（bill）。值都是拼好的 HTML，动态文本已 esc()"""
+    icon: str
+    name: str
+    summary: str = ""
+    kv: list = field(default_factory=list)      # [(名称, 值)]
+    grids: list = field(default_factory=list)   # [(表头元组, [行元组, ...])]
+    lines: list = field(default_factory=list)   # 补充段落（警告、提示）
+    note: str = ""
+    top: list = field(default_factory=list)
+    bill: str = ""
+    empty: bool = False   # 没有资源：只在页脚「无资源」里列个名字
+    error: str = ""       # 查询失败：折叠块里放失败原因
+    metrics: list = field(default_factory=list)  # 属于这一块的指标（判断要不要默认展开）
 
 
 @dataclass
@@ -156,6 +184,7 @@ class Section:
     sub: str = ""
     detail: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    rich: list = field(default_factory=list)  # rich 报告的折叠块（Cloudflare 一个来源有好几块）
 
 
 def aws_client(service: str, region: str):
@@ -325,6 +354,19 @@ def fmt_reset(dt: datetime) -> str:
     return f"{hours:.0f}小时" if hours < 48 else f"{math.ceil(hours / 24)}天"
 
 
+def rtime(dt: datetime) -> str:
+    """rich 报告里的重置时刻：12-27 07:52 · 14天后（按 REPORT_TZ 显示）"""
+    return f"{dt.astimezone(REPORT_TZ):%m-%d %H:%M} · {fmt_reset(dt)}后"
+
+
+_RE_UNIT = re.compile(r"(\d)(TB|GB|MB|KB|B|ms)(?![A-Za-z])")
+
+
+def sp(x: str) -> str:
+    """rich 报告里数字和单位之间加空格：57.4GB → 57.4 GB（只认字节和毫秒单位，次数的 K / M 不动）"""
+    return _RE_UNIT.sub(r"\1 \2", x)
+
+
 # ---------------------------------------------------------------- BWH
 def get_bwh_data() -> Section:
     try:
@@ -351,8 +393,13 @@ def get_bwh_data() -> Section:
                  bq(quota("流量", pct, fmt_gb(used_gb), fmt_gb(BWH_TOTAL_GB), fmt_gb(remain_gb))),
                  reset_line]
         metric = Metric("bwh", "BWH 流量", pct, str(reset_ts), f"{used_gb:.1f} / {BWH_TOTAL_GB:.0f}GB",
-                        days=cycle_days(reset_dt), limit=BWH_TOTAL_GB, unit="GB")
-        sec = Section("\n".join(lines), [metric], sub="本周期", notes=[reset_line])
+                        days=cycle_days(reset_dt), limit=BWH_TOTAL_GB, unit="GB",
+                        table=f"{fmt_gb(used_gb)} / {fmt_gb(BWH_TOTAL_GB)}", short="BWH 流量", reset=reset_dt)
+        daily = fmt_gb(remain_gb / remain_days)
+        rich = Rich("🖥", "BWH", f"剩 {fmt_gb(remain_gb)} · 日均可用 {daily}",
+                    kv=[("已用", f"{fmt_gb(used_gb)} / {fmt_gb(BWH_TOTAL_GB)}"), ("剩余", fmt_gb(remain_gb)),
+                        ("日均可用", daily), ("重置", rtime(reset_dt))])
+        sec = Section("\n".join(lines), [metric], sub="本周期", notes=[reset_line], rich=[rich])
         sec.label = BWH_NAME or str(data.get("plan") or "").strip()[:24] or "VPS"
         return sec
     except Exception as e:
@@ -390,6 +437,7 @@ def get_aws_data() -> Section:
             return sum(p.get("Sum", 0) for p in res.get("metricData", []))
 
         lines, metrics, detail, daily = [hdr("☁️ Lightsail", "本月")], [], [], []
+        rows = []  # rich：每台一行
         for inst in instances:
             name = inst["name"]
             quota_gb = inst["networking"]["monthlyTransfer"]["gbPerMonthAllocated"]
@@ -397,6 +445,7 @@ def get_aws_data() -> Section:
             if not quota_gb:
                 lines.append(f"<b>{esc(name)}</b>：已用 <b>{fmt_gb(used_gb)}</b>（无额度信息）")
                 detail.append(f"🖥 <b>{esc(name)}</b> · 已用 <b>{fmt_gb(used_gb)}</b> · 无额度信息")
+                rows.append((esc(name), fmt_gb(used_gb), "无额度信息"))
                 continue
             remain_gb = max(quota_gb - used_gb, 0)
             pct = used_gb / quota_gb * 100
@@ -404,15 +453,20 @@ def get_aws_data() -> Section:
                             + [f"└ 日均可用 <b>{fmt_gb(remain_gb / remain_days)}</b>"]))
             metrics.append(Metric(f"lightsail:{name}", f"Lightsail {name} 流量", pct,
                                   now.strftime("%Y-%m"), f"{used_gb:.1f} / {quota_gb}GB",
-                                  days=(next_reset - start).days, limit=float(quota_gb), unit="GB"))
+                                  days=(next_reset - start).days, limit=float(quota_gb), unit="GB",
+                                  table=f"{fmt_gb(used_gb)} / {fmt_gb(quota_gb)}", short=f"LS {name}",
+                                  reset=next_reset))
             daily.append((name, fmt_gb(remain_gb / remain_days)))
+            rows.append((esc(name), f"{fmt_gb(used_gb)} / {fmt_gb(quota_gb)}", fmt_gb(remain_gb / remain_days)))
         reset_line = f"🔄 {fmt_reset(next_reset)}后重置 <i>({fmt_dt(next_reset)})</i>"
         lines.append(reset_line)
         if len(daily) == 1:  # 只有一台：日均可用并进重置那一行
             notes = [f"{reset_line} · 日均可用 <b>{daily[0][1]}</b>"]
         else:
             notes = [reset_line] + [f"📅 <b>{esc(n)}</b> 日均可用 <b>{v}</b>" for n, v in daily]
-        return Section("\n".join(lines), metrics, sub="本月", detail=detail, notes=notes)
+        rich = Rich("☁️", "Lightsail", f"{len(rows)} 台 · {fmt_reset(next_reset)}后重置",
+                    grids=[(("实例", "已用 / 额度", "日均可用"), rows)], kv=[("重置", rtime(next_reset))])
+        return Section("\n".join(lines), metrics, sub="本月", detail=detail, notes=notes, rich=[rich])
     except Exception as e:
         logger.exception("AWS 查询失败")
         return Section(hdr("☁️ Lightsail") + "\n" + err(f"查询失败：{type(e).__name__}: {e}"))
@@ -468,23 +522,34 @@ def get_cloudfront_data() -> Section:
                             fmt_num(remain_req))),
                  reset_line]
         notes = [reset_line]
+        kv = [("流量", f"{fmt_gb(used_gb)} / {fmt_gb(CLOUDFRONT_LIMIT_GB)}"),
+              ("请求", f"{fmt_num(used_req)} / {fmt_num(CLOUDFRONT_LIMIT_REQUESTS)}"),
+              ("日均可用", f"{fmt_gb(remain_gb / remain_days)} · {fmt_num(remain_req / remain_days)} 次")]
+        summary = f"剩 {fmt_gb(remain_gb)} · {fmt_num(remain_req)} 次"
         if elapsed >= 86400:  # 第 1 天数据太少，不外推
             k = month_sec / elapsed
             proj = used_gb * k / CLOUDFRONT_LIMIT_GB * 100
             warn = " ⚠️ <u>会超额</u>" if proj >= 100 else ""
             lines.append(f"📈 预计月底 <b>{fmt_gb(used_gb * k)}</b> / {fmt_num(used_req * k)}次{warn}")
             notes.append(lines[-1])
+            summary = f"预计月底 {fmt_gb(used_gb * k)} · {fmt_num(used_req * k)} 次" + (" ⚠️" if warn else "")
+            kv.append(("预计月底", f"{fmt_gb(used_gb * k)} · {fmt_num(used_req * k)} 次{warn}"))
+        kv.append(("重置", rtime(next_reset)))
         text = "\n".join(lines)
         period = now.strftime("%Y-%m")
         days = (next_reset - start).days
         metrics = [
             Metric("cloudfront:gb", "CloudFront 出流量", gb_pct, period,
-                   f"{used_gb:.1f} / {CLOUDFRONT_LIMIT_GB:.0f}GB", days=days, limit=CLOUDFRONT_LIMIT_GB, unit="GB"),
+                   f"{used_gb:.1f} / {CLOUDFRONT_LIMIT_GB:.0f}GB", days=days, limit=CLOUDFRONT_LIMIT_GB, unit="GB",
+                   table=f"{fmt_gb(used_gb)} / {fmt_gb(CLOUDFRONT_LIMIT_GB)}", short="CF 流量", reset=next_reset),
             Metric("cloudfront:req", "CloudFront 请求数", req_pct, period,
                    f"{used_req:,.0f} / {CLOUDFRONT_LIMIT_REQUESTS:,}", days=days,
-                   limit=CLOUDFRONT_LIMIT_REQUESTS, unit="次"),
+                   limit=CLOUDFRONT_LIMIT_REQUESTS, unit="次",
+                   table=f"{fmt_num(used_req)} / {fmt_num(CLOUDFRONT_LIMIT_REQUESTS)}", short="CF 请求",
+                   reset=next_reset),
         ]
-        return Section(text, metrics, sub=sub, notes=notes)
+        rich = Rich("🌐", "CloudFront", summary, kv=kv, note=f"{len(dist_ids)} 个分发")
+        return Section(text, metrics, sub=sub, notes=notes, rich=[rich])
     except Exception as e:
         logger.exception("CloudFront 查询失败")
         return Section(hdr("🌐 CloudFront") + "\n" + err(f"查询失败：{type(e).__name__}: {e}"))
@@ -512,7 +577,8 @@ def get_aws_bill_data() -> Section:
         if not metrics:
             hint = ("❔ 没有账单数据。到 Billing → Billing preferences → Alert preferences "
                     "勾选 <b>Receive CloudWatch Billing Alerts</b>，约 15 分钟后生效")
-            sec = Section(f"{title}\n{hint}", sub="本月预估", notes=[hint])
+            sec = Section(f"{title}\n{hint}", sub="本月预估", notes=[hint],
+                          rich=[Rich("💵", "AWS 账单", "没有账单数据", lines=[hint])])
             _bill_cache.update(ts=time.monotonic(), section=sec)
             return sec
 
@@ -565,7 +631,14 @@ def get_aws_bill_data() -> Section:
                          f"{total_ts.astimezone(REPORT_TZ):%H:%M} · 税前预估，AWS 每天更新几次</i>")
             notes.append(f"🕒 数据时间 {fmt_date(total_ts.astimezone(REPORT_TZ))} "
                          f"{total_ts.astimezone(REPORT_TZ):%H:%M} <i>· 税前预估，AWS 每天更新几次</i>")
-        sec = Section("\n".join(lines), metrics_out, sub="本月预估", detail=detail, notes=notes,
+        bill = f"AWS <b>${total:.2f}</b>" + (f" / 线 ${AWS_BILL_LIMIT_USD:g}" if AWS_BILL_LIMIT_USD > 0 else "")
+        kv = [(esc(name), f"${val:.2f}") for name, val in sorted(items, key=lambda x: -x[1])] or [("收费项目", "没有")]
+        note = "税前预估，AWS 每天更新几次"
+        if total_ts:
+            note = f"数据时间 {total_ts.astimezone(REPORT_TZ):%m-%d %H:%M} · {note}"
+        summary = f"本月 ${total:.2f}" + (f" · 告警线 ${AWS_BILL_LIMIT_USD:g}" if AWS_BILL_LIMIT_USD > 0 else "")
+        rich = Rich("💵", "AWS 账单", summary, kv=kv, note=note, bill=bill)
+        sec = Section("\n".join(lines), metrics_out, sub="本月预估", detail=detail, notes=notes, rich=[rich],
                       bill={"name": "AWS", "amount": round(float(total), 4), "currency": "USD", "tz": "UTC",
                             "ts": int(total_ts.timestamp()) if total_ts else int(now.timestamp())})
         _bill_cache.update(ts=time.monotonic(), section=sec)
@@ -769,7 +842,7 @@ _p90_ok = True  # cpuTimeP90 字段可用；第一次查失败后改为 False
 
 def cf_worker_health(now: datetime):
     """各 Worker 近 24 小时的 CPU 分位数、调用次数、子请求、出错次数。
-    返回 (TG 行, 指标, 面板明细, 面板状态行)；CPU P90 按脚本各一条指标（近 1 小时，调用太少时用近 24 小时），
+    返回 (TG 行, 指标, 面板明细, 面板状态行, rich 明细表)；CPU P90 按脚本各一条指标（近 1 小时，调用太少时用近 24 小时），
     上限 CF_WORKERS_CPU_MS；被平台以超 CPU / 资源限制终止过的，另加一条提醒"""
     global _p90_ok
     params = dict(acc=CLOUDFLARE_ACCOUNT_ID, day=iso(now - timedelta(days=1)), hour=iso(now - timedelta(hours=1)), end=iso(now))
@@ -801,7 +874,7 @@ def cf_worker_health(now: datetime):
     today = now.strftime("%Y-%m-%d")
     ms = lambda us: float(us or 0) / 1000  # noqa: E731
     fmt = lambda v: f"{v:.1f}".rstrip("0").rstrip(".") if v < 100 else f"{v:.0f}"  # noqa: E731
-    tg, metrics, detail = [], [], []
+    tg, metrics, detail, rows = [], [], [], []
     for name, r in sorted(day.items(), key=lambda kv: -int((kv[1].get("sum") or {}).get("requests") or 0))[:6]:
         sm, q = r.get("sum") or {}, r.get("quantiles") or {}
         req = int(sm.get("requests") or 0)
@@ -837,11 +910,15 @@ def cf_worker_health(now: datetime):
         g24 = ms(q.get(gauge))
         tg.append(f"└ <code>{esc(name)}</code> {fmt_num(req)} 次 · CPU {gname} <b>{fmt(g24)}ms</b>{' ⚠️' if g24 >= CF_WORKERS_CPU_MS else ''}"
                   + (f" · 🛑 {err_txt}" if err_txt else ""))
+        cpu_cell = f"{fmt(g24)}ms" + (" ⚠️" if g24 >= CF_WORKERS_CPU_MS else "")
+        rows.append((esc(name), fmt_num(req), f"<b>{cpu_cell}</b>" if g24 >= CF_WORKERS_CPU_MS else cpu_cell,
+                     f"🛑 {err_txt}" if err_txt else "—"))
     notes = [f"ℹ️ 各 Worker：近 24 小时调用次数 · CPU P50 / P90 / P99 · 平均每次子请求 <i>· 免费版每次调用 CPU 上限 "
              f"{CF_WORKERS_CPU_MS:g}ms、子请求 50 个</i>"] if detail else []
     if tg:
         tg.insert(0, f"🧠 <b>CPU</b> <i>近 24 小时 · 上限 {CF_WORKERS_CPU_MS:g}ms/次</i>")
-    return tg, metrics, detail, notes
+    grid = ((("Worker", "24h 调用", f"CPU {gname}", "异常"), rows),) if rows else ()
+    return tg, metrics, detail, notes, grid
 
 
 def cf_workers_block(now: datetime):
@@ -881,6 +958,9 @@ def cf_workers_block(now: datetime):
                 + [f"└ {detail}"]),
              f"🔄 {reset_h:.0f}小时后重置"]
     panel = {"sub": "今日", "detail": [f"🧮 {detail}"], "notes": [lines[-1]]}
+    rich = Rich("⚡", "Workers &amp; Pages", f"今日 {fmt_num(total)}",
+                kv=[("今日请求", f"{fmt_num(total)} / {fmt_num(CF_WORKERS_DAILY_LIMIT)}"), ("其中", detail)],
+                note=f"CPU 上限 {CF_WORKERS_CPU_MS:g}ms/次")
 
     # 账期汇总：对应控制台 Usage 页下方的 Requests / CPU time 卡片
     try:
@@ -890,20 +970,26 @@ def cf_workers_block(now: datetime):
             period_line += f" · CPU <b>{fmt_ms(p_cpu)}</b>"
         lines.append(period_line)
         panel["notes"].append(period_line)
+        rich.summary += f" · 账期 {fmt_num(p_req)}"
+        rich.kv.append(("账期", f"{p_start:%m-%d} – {p_end:%m-%d} · {fmt_num(p_req)}"
+                        + (f" · CPU {fmt_ms(p_cpu)}" if p_cpu is not None else "")))
     except CFError as e:
         logger.warning("账期用量查询失败：%s", e)
 
     top = sorted(per_script.items(), key=lambda kv: kv[1], reverse=True)[:3]
     if len(per_script) > 1:
         lines.append("🏆 " + " · ".join(f"<code>{esc(k)}</code> {fmt_num(v)}" for k, v in top))
+    rich.kv.append(("重置", f"{reset_h:.0f}小时后"))
     metric = Metric("cloudflare:workers", "Cloudflare Workers/Pages 今日请求", pct,
                     start.strftime("%Y-%m-%d"), f"{total:,} / {CF_WORKERS_DAILY_LIMIT:,}",
-                    kind="daily", limit=CF_WORKERS_DAILY_LIMIT, unit="次")
+                    kind="daily", limit=CF_WORKERS_DAILY_LIMIT, unit="次",
+                    table=f"{fmt_num(total)} / {fmt_num(CF_WORKERS_DAILY_LIMIT)}", short="Workers",
+                    reset=start + timedelta(days=1))
     metrics = [metric]
 
     # 各 Worker 的 CPU、子请求、出错（面板上每个 Worker 一行明细 + 一条 CPU 指标）；查不到不影响上面的请求数
     try:
-        h_tg, h_metrics, h_detail, h_notes = cf_worker_health(now)
+        h_tg, h_metrics, h_detail, h_notes, rich.grids = cf_worker_health(now)
         lines += h_tg
         metrics += h_metrics
         panel["detail"] += h_detail
@@ -911,6 +997,8 @@ def cf_workers_block(now: datetime):
     except CFError as e:
         logger.warning("Worker CPU / 出错数据查询失败：%s", e)
         panel["notes"].append(err(f"各 Worker 的 CPU 查询失败：{e}"))
+        rich.lines.append(panel["notes"][-1])
+    panel["rich"] = rich
     return lines, metrics, panel
 
 
@@ -942,6 +1030,8 @@ def cf_r2_block(now: datetime):
 
     box, extra, metrics = [], [], []  # box：额度（放引用块）；extra：明细和提示
     detail, notes = [], []  # 面板：明细（各存储桶、各操作）/ 状态（失败、未归类、查询出错）
+    rich = Rich("🪣", "R2")
+    summary = []
 
     # --- 存储：取每个 bucket 最新的一条快照（payload + metadata）
     try:
@@ -967,12 +1057,17 @@ def cf_r2_block(now: datetime):
             top = sorted(latest.items(), key=lambda kv: kv[1][1], reverse=True)[:5]
             extra.append("📦 " + " · ".join(f"<code>{esc(b)}</code> {fmt_bytes(v[1])}" for b, v in top))
             detail += [f"📦 <code>{esc(b)}</code> · {fmt_bytes(v[1])}" for b, v in top]
+            rich.grids.append((("存储桶", "大小"), [(esc(b), fmt_bytes(v[1])) for b, v in top]))
         metrics.append(Metric("cloudflare:r2_storage", "R2 存储", pct, month,
                               f"{fmt_bytes(total)} / {CF_R2_STORAGE_GB:g}GB",
-                              kind="size", limit=limit_bytes, unit="B"))
+                              kind="size", limit=limit_bytes, unit="B",
+                              table=f"{fmt_bytes(total)} / {CF_R2_STORAGE_GB:g}GB", short="R2 存储"))
+        rich.kv.append(("存储", f"{fmt_bytes(total)} / {CF_R2_STORAGE_GB:g}GB"))
+        summary.append(f"存储 {fmt_bytes(total)}")
     except CFError as e:
         extra.append(err(f"存储查询失败：{e}{cf_hint(str(e))}"))
         notes.append(extra[-1])
+        rich.lines.append(extra[-1])
 
     # --- 操作次数：本月累计，按 Class A / B 归类
     try:
@@ -1017,23 +1112,34 @@ def cf_r2_block(now: datetime):
             top = sorted(per_action.items(), key=lambda kv: kv[1], reverse=True)[:4]
             extra.append("🔍 " + " · ".join(f"<code>{esc(k)}</code> {fmt_num(v)}" for k, v in top))
             detail += [f"🔍 <code>{esc(k)}</code> · {fmt_num(v)}" for k, v in top]
+            rich.grids.append((("操作", "次数"), [(esc(k), fmt_num(v)) for k, v in top]))
         if failed:
             extra.append(f"⚠️ 其中 <b>{fmt_num(failed)}</b> 次为失败请求（如访问不存在的文件）")
             notes.append(extra[-1])
+            rich.lines.append(extra[-1])
         if other:
             extra.append(f"❔ 另有 {fmt_num(other)} 次操作未能归类，未计入")
             notes.append(extra[-1])
+            rich.lines.append(extra[-1])
         p_end = next_month_start(now)
         days = (p_end - month_start(now)).days
         metrics.append(Metric("cloudflare:r2_a", "R2 Class A 操作", pa, month, f"{a:,} / {CF_R2_CLASS_A:,}",
-                              days=days, limit=CF_R2_CLASS_A, unit="次"))
+                              days=days, limit=CF_R2_CLASS_A, unit="次",
+                              table=f"{fmt_num(a)} / {fmt_num(CF_R2_CLASS_A)}", short="R2 A 类", reset=p_end))
         metrics.append(Metric("cloudflare:r2_b", "R2 Class B 操作", pb, month, f"{b:,} / {CF_R2_CLASS_B:,}",
-                              days=days, limit=CF_R2_CLASS_B, unit="次"))
+                              days=days, limit=CF_R2_CLASS_B, unit="次",
+                              table=f"{fmt_num(b)} / {fmt_num(CF_R2_CLASS_B)}", short="R2 B 类", reset=p_end))
+        rich.kv += [("A 类操作", f"{fmt_num(a)} / {fmt_num(CF_R2_CLASS_A)}"),
+                    ("B 类操作", f"{fmt_num(b)} / {fmt_num(CF_R2_CLASS_B)}"), ("操作重置", rtime(p_end))]
+        summary.append(f"A {fmt_num(a)} · B {fmt_num(b)}")
         notes.insert(0, f"🔄 操作次数 {fmt_reset(p_end)}后重置 <i>({fmt_dt(p_end)})</i>")
     except CFError as e:
         extra.append(err(f"操作次数查询失败：{e}{cf_hint(str(e))}"))
         notes.append(extra[-1])
-    return [hdr("🪣 R2", "本月"), bq(box)] + extra, metrics, {"sub": "本月", "detail": detail, "notes": notes}
+        rich.lines.append(extra[-1])
+    rich.summary = " · ".join(summary) or "查询失败"
+    return [hdr("🪣 R2", "本月"), bq(box)] + extra, metrics, {"sub": "本月", "detail": detail, "notes": notes,
+                                                              "rich": rich}
 
 
 def cf_d1_databases():
@@ -1114,6 +1220,12 @@ def cf_d1_block(now: datetime):
     lines = [hdr("🗄 D1", "今日 · 全账号共享"), bq(box),
              f"🔄 读写 {reset_h:.0f}小时后重置 <i>· 超额当天查询会报错，不扣费</i>"]
     panel = {"sub": "今日 · 全账号共享", "detail": [], "notes": [lines[-1]]}
+    rich = Rich("🗄", "D1", "", kv=[("读取行", f"{fmt_num(read)} / {fmt_num(CF_D1_ROWS_READ)}"),
+                                    ("写入行", f"{fmt_num(written)} / {fmt_num(CF_D1_ROWS_WRITTEN)}"),
+                                    ("存储", f"{fmt_bytes(storage)} / {CF_D1_STORAGE_GB:g}GB"),
+                                    ("重置", f"{reset_h:.0f}小时后")],
+                note="全账号共享 · 超额当天查询会报错，不扣费")
+    db_rows = []
 
     # 每个数据库一行：今日读/写行数、查询次数、大小（单库上限 500MB）
     db_max = CF_D1_DB_MAX_MB * 1e6
@@ -1125,6 +1237,8 @@ def cf_d1_block(now: datetime):
         size_txt = f"{fmt_bytes(size)}/{CF_D1_DB_MAX_MB:g}MB" if size is not None else "大小未知"
         per_lines.append(f"📁 <b>{esc(names.get(dbid, dbid[:8]))}</b> · 读 {fmt_num(r_)} · 写 {fmt_num(w_)} · "
                          f"查询 {fmt_num(rq + wq)} · <code>{esc(size_txt)}</code>")
+        db_rows.append((esc(names.get(dbid, dbid[:8])), fmt_num(r_), fmt_num(w_), fmt_num(rq + wq),
+                        fmt_bytes(size) if size is not None else "?"))
         # 面板上每个库的大小已经是一条进度条，这里只留今日读写
         panel["detail"].append(f"📁 <b>{esc(names.get(dbid, dbid[:8]))}</b> · 读 {fmt_num(r_)} · 写 {fmt_num(w_)} · "
                                f"查询 {fmt_num(rq + wq)}" + ("" if size is not None else " · 大小未知"))
@@ -1137,14 +1251,23 @@ def cf_d1_block(now: datetime):
     if dbs is None:
         lines.append("<i>ℹ️ Token 没有 D1 Read 权限，数据库名用 ID 前 8 位显示</i>")
         panel["notes"].append("ℹ️ Token 没有 D1 Read 权限，数据库名用 ID 前 8 位显示")
+        rich.note += " · Token 没有 D1 Read 权限，库名用 ID 前 8 位"
+    if db_rows:
+        rich.grids.append((("库", "读", "写", "查询", "大小"), db_rows))
+    rich.summary = (f"{len(db_rows)} 个库 · " if db_rows else "") + f"读 {fmt_num(read)} · 写 {fmt_num(written)}"
+    tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    panel["rich"] = rich
 
     metrics += [
         Metric("cloudflare:d1_read", "D1 今日读取行", pr, today, f"{read:,} / {CF_D1_ROWS_READ:,}",
-               kind="daily", limit=CF_D1_ROWS_READ, unit="行"),
+               kind="daily", limit=CF_D1_ROWS_READ, unit="行",
+               table=f"{fmt_num(read)} / {fmt_num(CF_D1_ROWS_READ)}", short="D1 读取", reset=tomorrow),
         Metric("cloudflare:d1_write", "D1 今日写入行", pw, today, f"{written:,} / {CF_D1_ROWS_WRITTEN:,}",
-               kind="daily", limit=CF_D1_ROWS_WRITTEN, unit="行"),
+               kind="daily", limit=CF_D1_ROWS_WRITTEN, unit="行",
+               table=f"{fmt_num(written)} / {fmt_num(CF_D1_ROWS_WRITTEN)}", short="D1 写入", reset=tomorrow),
         Metric("cloudflare:d1_storage", "D1 存储", ps, "size", f"{fmt_bytes(storage)} / {CF_D1_STORAGE_GB:g}GB",
-               kind="size", limit=limit_bytes, unit="B"),
+               kind="size", limit=limit_bytes, unit="B",
+               table=f"{fmt_bytes(storage)} / {CF_D1_STORAGE_GB:g}GB", short="D1 存储"),
     ]
     return lines, metrics, panel
 
@@ -1220,9 +1343,10 @@ def cf_cdn_block(now: datetime):
         hint = ("❔ 没有找到域名。可能原因：① 账号下没有托管域名（只用 pages.dev / R2 就没有 CDN 流量可查）；"
                 "② Token 缺少 Zone Read 权限，或 Zone Resources 没包含域名。"
                 "不想加权限的话，在配置里填 <code>CLOUDFLARE_ZONES=名称=ZoneID</code> 即可")
-        return lines + [hint], [], {"sub": sub, "notes": [hint]}
+        return lines + [hint], [], {"sub": sub, "notes": [hint],
+                                    "rich": Rich("📈", "CDN", "没有找到域名", lines=[hint])}
     tot_req = tot_bytes = 0
-    box, detail = [], []
+    box, detail, rows, errs = [], [], [], []
     for n, (label, zid) in enumerate(zones, 1):
         if looks_like_host(label) or label == zid[:8]:  # 自动列出的是域名、没起名的是 ID 前缀，都不发
             label = "站点" if len(zones) == 1 else f"站点 {n}"
@@ -1231,6 +1355,7 @@ def cf_cdn_block(now: datetime):
         except CFError as e:
             box.append(err(f"{label}：查询失败 {e}{cf_hint(str(e))}"))
             detail.append(box[-1])
+            errs.append(box[-1])
             continue
         tot_req += m_req
         tot_bytes += m_bytes
@@ -1238,19 +1363,26 @@ def cf_cdn_block(now: datetime):
         box.append(f"└ 今日 {fmt_num(t_req)} · {fmt_bytes(t_bytes)}")
         detail.append(f"🌍 <b>{esc(label)}</b> · 请求 <b>{fmt_num(m_req)}</b> · 流量 <b>{fmt_bytes(m_bytes)}</b>"
                       f" <i>· 今日 {fmt_num(t_req)} / {fmt_bytes(t_bytes)}</i>")
+        rows.append((esc(label), f"{fmt_num(m_req)} 次 · {fmt_bytes(m_bytes)}", f"{fmt_num(t_req)} 次 · {fmt_bytes(t_bytes)}"))
     lines.append(bq(box, expandable=len(zones) > 3))
     notes = []
     if len(zones) > 1:
         lines.append(f"Σ 合计 · 请求 <b>{fmt_num(tot_req)}</b> · 流量 <b>{fmt_bytes(tot_bytes)}</b>")
         notes.append(lines[-1])
-    return lines, [], {"sub": sub, "detail": detail, "notes": notes}
+    rich = Rich("📈", "CDN", f"本月 {fmt_num(tot_req)} 次 · {fmt_bytes(tot_bytes)}", lines=errs,
+                note="免费计划无上限，仅供参考")
+    if len(rows) == 1:
+        rich.kv = [("本月", rows[0][1]), ("今日", rows[0][2])]
+    elif rows:
+        rich.grids = [(("站点", "本月", "今日"), rows)]
+    return lines, [], {"sub": sub, "detail": detail, "notes": notes, "rich": rich}
 
 
 def get_cloudflare_data() -> Section:
     if not HEX32.match(CLOUDFLARE_ACCOUNT_ID):
         return Section(hdr("🟠 Cloudflare") + "\n" + err("CLOUDFLARE_ACCOUNT_ID 格式不对（应为 32 位十六进制）"))
     now = datetime.now(timezone.utc)
-    blocks, metrics, parts = [], [], {}
+    blocks, metrics, parts, riches = [], [], {}, {}
     for name, block in (("Workers & Pages", cf_workers_block), ("R2", cf_r2_block), ("D1", cf_d1_block),
                         ("CDN", cf_cdn_block)):
         try:
@@ -1264,13 +1396,18 @@ def get_cloudflare_data() -> Section:
             logger.exception("Cloudflare %s 查询异常", name)
             text = err(f"{name} 查询异常：{type(e).__name__}")
             blk_metrics, panel = [], {"notes": [text]}
+        rb = panel.get("rich") or Rich("", esc(name), empty=bool(panel.get("empty")),
+                                       error="" if panel.get("empty") else text)
+        rb.metrics = blk_metrics
+        riches[name] = rb
         # R2 / D1 没有存储桶、数据库时 empty=True，面板上不显示
         parts[name] = {"name": name, "text": text, "metrics": blk_metrics, "empty": bool(panel.get("empty")),
                        "sub": panel.get("sub", ""), "detail": panel.get("detail", []), "notes": panel.get("notes", [])}
         blocks.append(text)
     # 面板上拆成几张卡：CDN 流量放最前，其次 D1、Workers & Pages、R2（TG 消息里的顺序不变）
     order = [parts[k] for k in ("CDN", "D1", "Workers & Pages", "R2")]  # dict 列表
-    return Section("<b>🟠 Cloudflare</b>  ━━━━━━━━\n\n" + "\n\n".join(blocks), metrics, parts=order)
+    return Section("<b>🟠 Cloudflare</b>  ━━━━━━━━\n\n" + "\n\n".join(blocks), metrics, parts=order,
+                   rich=[riches[k] for k in ("Workers & Pages", "D1", "R2", "CDN")])
 
 
 # ---------------------------------------------------------------- Oracle Cloud
@@ -1387,7 +1524,15 @@ def get_oracle_data() -> Section:
                               fmt_bytes(max(limit_bytes - out_total, 0)))))
         metrics.append(Metric("oci:egress", "Oracle 出站流量", pct, period,
                               f"{fmt_bytes(out_total)} / {OCI_EGRESS_LIMIT_TB:g}TB",
-                              days=(next_reset - start).days, limit=limit_bytes, unit="B"))
+                              days=(next_reset - start).days, limit=limit_bytes, unit="B",
+                              table=f"{fmt_bytes(out_total)} / {OCI_EGRESS_LIMIT_TB:g}TB", short="Oracle 出站",
+                              reset=next_reset))
+        remain_b = max(limit_bytes - out_total, 0)
+        rich = Rich("🔴", "Oracle", f"剩 {fmt_bytes(remain_b)} · 日均可用 {fmt_bytes(remain_b / remain_days)}",
+                    kv=[("出站", f"{fmt_bytes(out_total)} / {OCI_EGRESS_LIMIT_TB:g}TB"),
+                        ("日均可用", fmt_bytes(remain_b / remain_days)), ("重置", rtime(next_reset))],
+                    note=esc(OCI_REGION))
+        health = {}  # 实例 id -> (CPU 单元格, 网络单元格)，闲置检测开启时才有
         lines.append(f"🔄 {fmt_reset(next_reset)}后重置 <i>({fmt_dt(next_reset)})</i> · "
                      f"出站日均可用 <b>{fmt_bytes(max(limit_bytes - out_total, 0) / remain_days)}</b>")
         notes = [lines[-1]]
@@ -1416,6 +1561,7 @@ def get_oracle_data() -> Section:
                 if i.lifecycle_state != "RUNNING":
                     idle.append(f"⏸ {who} · 状态 <code>{esc(i.lifecycle_state)}</code>")
                     detail[i.id] = f"⏸ {who} · 状态 <code>{esc(i.lifecycle_state)}</code> · 出站 {fmt_bytes(egress.get(i.id, 0))}"
+                    health[i.id] = (f"⏸ {esc(i.lifecycle_state)}", "—")
                     continue
 
                 # 网络利用率 = 每 5 分钟收/发中较大的那个，换算成 bps 后除以实例带宽
@@ -1434,6 +1580,7 @@ def get_oracle_data() -> Section:
                     idle.append("└ Cloud Agent 的 Compute Instance Monitoring 插件没在上报，无法判断")
                     idle.append(out_line)
                     detail[i.id] = f"❔ {who} · {why} · {net_txt} · 出站 {fmt_bytes(egress.get(i.id, 0))}{young}"
+                    health[i.id] = (f"❔ {why}", f"{net95:.2f}%" if net95 is not None else "—")
                     continue
 
                 net_low = net95 is None or net95 < OCI_IDLE_LINE
@@ -1444,6 +1591,8 @@ def get_oracle_data() -> Section:
                 idle.append(out_line)
                 detail[i.id] = (f"{icon} {who} · CPU p95 {cpu_txt} · {net_txt} · "
                                 f"出站 {fmt_bytes(egress.get(i.id, 0))}{young}")
+                health[i.id] = (f"{icon} " + (f"<mark><b>{cpu95:.1f}%</b></mark>" if at_risk else f"{cpu95:.1f}%"),
+                                f"{net95:.2f}%" if net95 is not None else "—")
                 text = ""
                 if at_risk:
                     where = f"已低于 {OCI_IDLE_LINE:g}% 回收线" if cpu95 < OCI_IDLE_LINE else f"接近 {OCI_IDLE_LINE:g}% 回收线"
@@ -1455,7 +1604,16 @@ def get_oracle_data() -> Section:
             lines.append(bq(idle))
             lines.append("<i>ℹ️ 回收需 CPU、网络（A1 还有内存）同时偏低；内存未监控，A1 按最坏情况算</i>")
             notes.append(f"💤 闲置检测 <i>· 近 7 天 p95 · 回收线 {OCI_IDLE_LINE:g}% · A1 内存未监控，按最坏情况算</i>")
-        return Section("\n".join(lines), metrics, sub=OCI_REGION, detail=list(detail.values()), notes=notes)
+            rich.note += f" · 闲置检测：近 7 天 p95，回收线 {OCI_IDLE_LINE:g}%，A1 内存未监控按最坏情况算"
+        insts = sorted(instances, key=lambda x: x.display_name)
+        if OCI_IDLE_CHECK:
+            rich.grids.append((("实例", "CPU p95", "网络 p95", "出站"),
+                               [(esc(i.display_name), *health.get(i.id, ("—", "—")), fmt_bytes(egress.get(i.id, 0)))
+                                for i in insts]))
+        elif len(insts) > 1:
+            rich.grids.append((("实例", "出站"), [(esc(i.display_name), fmt_bytes(egress.get(i.id, 0))) for i in insts]))
+        return Section("\n".join(lines), metrics, sub=OCI_REGION, detail=list(detail.values()), notes=notes,
+                       rich=[rich])
     except Exception as e:
         logger.exception("Oracle 查询失败")
         return Section(f"{title}\n" + err(f"查询失败：{oci_hint(e)}"))
@@ -1545,7 +1703,8 @@ def get_aliyun_data() -> Section:
     days = cycle_days(next_reset)
     metrics = [
         Metric("aliyun:cdt", "阿里云 CDT 流量", pct, period, f"{used:.1f} / {quota_gb:g}GB",
-               days=days, limit=quota_gb, unit="GB"),
+               days=days, limit=quota_gb, unit="GB",
+               table=f"{fmt_gb(used)} / {fmt_gb(quota_gb)}", short="阿里云 CDT", reset=next_reset),
         *([Metric("aliyun:cost", "阿里云本月费用（相对费用熔断线）", cost_pct, period,
                   f"{float(st.get('cost') or 0):.2f} / {cost_limit:g} {st.get('currency', 'USD')}",
                   days=days, limit=cost_limit, unit=st.get("currency", "USD"))]
@@ -1555,7 +1714,29 @@ def get_aliyun_data() -> Section:
                f"⚠️ <b>cdt-guard 已 {age_min:.0f} 分钟没有更新状态</b>，阿里云 CDT 熔断可能失效。"
                f"在服务器上运行 <code>bash init.sh status</code> 检查" if stale else ""),
     ]
-    return Section("\n".join(lines), metrics, sub=f"本月 · {pool}", detail=detail, notes=notes)
+    # rich：守护状态放总表下面（最要紧的一行），其余进折叠块
+    g_icon, g_text = guard.split(" ", 1)
+    top = f"🛡 CDT {esc(g_text)} · 距熔断 <b>{fmt_gb(remain_to_limit)}</b> · 实例 {esc(st.get('status', '?'))}"
+    if g_icon != "✅":
+        top = f"{g_icon} <b>CDT {esc(g_text)}</b> · 距熔断 {fmt_gb(remain_to_limit)} · 实例 {esc(st.get('status', '?'))}"
+    kv = [("熔断线", f"{limit:g}GB · {esc(mode)}"), ("距熔断", f"<b>{fmt_gb(remain_to_limit)}</b>"),
+          ("日均可用", fmt_gb(remain_to_limit / remain_days)),
+          ("当前速率", f"{float(st.get('rate_gbh') or 0):.2f}GB/h")]
+    if st.get("komari_gb") is not None:
+        kv.append(("实时 / CDT 口径", f"{fmt_gb(float(st['komari_gb']))} / {fmt_gb(float(st.get('cdt_gb') or 0))}"))
+    bill = ""
+    if cost_pct is not None:
+        cost, cur = float(st.get("cost") or 0), st.get("currency", "USD")
+        kv.append(("本月应付", f"{cost:.2f} / {cost_limit:g} {esc(cur)}"))
+        bill = f"阿里云 <b>{cost:.2f}</b> / 熔断 {cost_limit:g} {esc(cur)}"
+    kv.append(("重置", rtime(next_reset)))
+    grids = [(("实例", "状态", "公网 IP"), [(esc(host), esc(st.get("status", "?")), "有" if st.get("ip") else "无")])]
+    if len(st.get("by_region") or {}) > 1:
+        grids.append((("地域", "用量"), [(esc(r), fmt_gb(g)) for r, g in sorted(st["by_region"].items())]))
+    rich = Rich("🟧", "阿里云 CDT", f"剩 {fmt_gb(max(quota_gb - used, 0))} · 距熔断 {fmt_gb(remain_to_limit)}",
+                kv=kv, grids=grids, lines=[x for x in notes if x.startswith("⚠️")], top=[top], bill=bill,
+                note=f"{pool} · 账单有几小时延迟")
+    return Section("\n".join(lines), metrics, sub=f"本月 · {pool}", detail=detail, notes=notes, rich=[rich])
 
 
 # ---------------------------------------------------------------- 汇总 / 缓存
@@ -1639,6 +1820,146 @@ async def build_report(title: str = "📊 用量报告", max_age: float = 30) ->
     alerts = "/".join(f"{t:g}%" for t in ALERT_THRESHOLDS)
     foot = f"<i>⏱ 播报间隔 {interval} · 告警线 {alerts}</i>"
     return SEP.join([head] + ([summary] if summary else []) + [s.text for s in sections] + [foot])
+
+
+# ---------------------------------------------------------------- rich 报告
+# 版式：标题 → 灰色时间 → 结论（全部正常一行 / 需要关注的引用块）→ 额度总表（按占比排序）→ 账单、守护 → 分隔线
+# → 每个来源一个折叠块（有问题的默认展开、排前面）→ 页脚。醒目格式（粗体行名、<mark>）只给越线的项
+R_ = ' align="right"'
+
+
+def _rich_table(head: tuple, rows: list, kv: bool = False) -> str:
+    """第一列左对齐，其余右对齐；kv=True 时没有表头（键值表）"""
+    def cells(row, tag):
+        return "".join(f"<{tag}>{sp(str(c))}</{tag}>" if i == 0 else f"<{tag}{R_}>{sp(str(c))}</{tag}>"
+                       for i, c in enumerate(row))
+    th = "" if kv else f"<tr>{cells(head, 'th')}</tr>"
+    return "<table compact>" + th + "".join(f"<tr>{cells(r, 'td')}</tr>" for r in rows) + "</table>"
+
+
+def _rich_blocks(sections: list) -> list:
+    blocks = []
+    for s in sections:
+        if s.rich:
+            for b in s.rich:
+                b.metrics = b.metrics or (s.metrics if len(s.rich) == 1 else [])
+            blocks += s.rich
+            continue
+        name = esc(s.name or s.label or "?")
+        if s.empty:
+            blocks.append(Rich("", name, empty=True))
+        else:  # 查询失败 / 超时：第一行是来源标题，后面是原因
+            body = s.text.split("\n", 1)
+            blocks.append(Rich("❌", name, error=body[-1], metrics=s.metrics))
+    return blocks
+
+
+def build_rich(sections: list, title: str = "📊 用量报告") -> str:
+    now = datetime.now(REPORT_TZ)
+    line = min(ALERT_THRESHOLDS) if ALERT_THRESHOLDS else 80
+    blocks = _rich_blocks(sections)
+    metrics = [m for s in sections for m in s.metrics]
+    is_hot = lambda m: m.notify and m.pct is not None and m.pct >= line  # noqa: E731
+    hot_ids = {id(m) for m in metrics if is_hot(m)}
+
+    # 结论：越线的额度、提醒（闲置、状态过期等）、查询失败的来源
+    rows = []
+    for m in sorted((m for m in metrics if id(m) in hot_ids), key=lambda m: -m.pct):
+        if m.text:
+            rows.append(m.text)
+        else:
+            tail = f" · {fmt_reset(m.reset)}后重置" if m.reset else ""
+            rows.append(f"<b>{esc(m.short or m.label)} {m.pct:.1f}%</b> · {sp(esc(m.table or m.detail))}{tail}")
+    rows += [f"❌ <b>{b.name}</b> 查询失败" for b in blocks if b.error]
+    head = [f"<h3>{'🔥 ' + esc(title.split(' ', 1)[-1]) + f' · {len(rows)} 项需要关注' if rows else esc(title)}</h3>",
+            f"<footer>{now:%m-%d %H:%M} {esc(now.tzname())}</footer>"]
+    if rows:
+        head.append("<blockquote>" + "<br>".join(rows) + "</blockquote>")
+    else:
+        quotas = [m for m in metrics if m.notify and not m.text and m.pct is not None]
+        top = max(quotas, key=lambda m: m.pct, default=None)
+        head.append("<p>✅ <b>全部正常</b>" + (f" · 最高 {esc(top.short or top.label)} <b>{top.pct:.1f}%</b>"
+                                              if top else "") + "</p>")
+
+    # 额度总表
+    table = sorted((m for m in metrics if m.table), key=lambda m: -m.pct)
+    if table:
+        body = []
+        for m in table:
+            name, pct = esc(m.short or m.label), f"<b>{m.pct:.1f}%</b>"
+            if id(m) in hot_ids:
+                name, pct = f"<b>{name}</b>", f"<mark>{pct}</mark>"
+            reset = fmt_reset(m.reset).replace("小时", "时") if m.reset else "—"
+            body.append(f"<tr><td>{name}</td><td{R_}>{sp(esc(m.table))}</td><td{R_}>{pct}</td><td{R_}>{reset}</td></tr>")
+        head.append(f"<table striped compact><tr><th>额度</th><th{R_}>已用 / 总量</th><th{R_}>占比</th>"
+                    f"<th{R_}>重置</th></tr>" + "".join(body) + "</table>")
+    bills = [b.bill for b in blocks if b.bill]
+    if bills:
+        head.append("<p>💰 本月账单 · " + " · ".join(bills) + "</p>")
+    head += [f"<p>{sp(t)}</p>" for b in blocks for t in b.top]
+
+    # 折叠块：有问题的（越线、提醒、失败、有警告段落）默认展开并排前面
+    shown = [b for b in blocks if not b.empty]
+    opened = {id(b) for b in shown if b.error or b.lines and any("⚠️" in x or "❌" in x for x in b.lines)
+              or any(id(m) in hot_ids for m in b.metrics)}
+    shown.sort(key=lambda b: id(b) not in opened)
+    parts = []
+    for b in shown:
+        summary = f"{b.icon} <b>{b.name}</b>" + (f" · {sp(b.summary)}" if b.summary else "")
+        if b.error:
+            summary += " · 查询失败"
+        inner = []
+        if b.kv:
+            inner.append(_rich_table((), b.kv, kv=True))
+        inner += [_rich_table(h, r) for h, r in b.grids if r]
+        inner += [f"<p>{x}</p>" for x in b.lines]
+        if b.error:
+            inner.append(f"<p>{b.error.replace(chr(10), '<br>')}</p>")
+        if b.note:
+            inner.append(f"<footer>{sp(b.note)}</footer>")
+        tag = "<details open>" if id(b) in opened else "<details>"
+        parts.append(f"{tag}<summary>{summary}</summary>{''.join(inner)}</details>")
+
+    foot = []
+    empty = [b.name for b in blocks if b.empty]
+    if empty:
+        foot.append("无资源：" + " · ".join(empty))
+    if len(sections) > 1:  # 单个来源的查询不写播报设置
+        interval = f"每 {REPORT_INTERVAL_SEC / 3600:g} 小时播报" if REPORT_INTERVAL_SEC > 0 else "定时播报已关闭"
+        foot += [interval, "告警线 " + " / ".join(f"{t:g}%" for t in ALERT_THRESHOLDS)]
+    tail = ["<hr/>"] + parts if parts else []
+    if foot:
+        tail.append(f"<footer>{' · '.join(foot)}</footer>")
+    return "".join(head + tail)
+
+
+RICH_MAX = 32000  # Telegram rich message 上限 32768 字符，留点余量
+
+
+async def send_report(bot_, chat_id: int, sections: list, title: str, classic: str, placeholder=None):
+    """REPORT_STYLE=rich 时发 rich message（有 placeholder 就原地改它）；失败或太长时退回 classic，消息不丢"""
+    if REPORT_STYLE == "rich":
+        doc = scrub(build_rich(sections, title))
+        if len(doc) <= RICH_MAX:
+            # skip_entity_detection：实例名、主机名（如 xxx.LA）不被自动识别成链接
+            kw = {"chat_id": chat_id, "rich_message": {"html": doc, "skip_entity_detection": True}}
+            try:
+                if placeholder is not None:
+                    await bot_.do_api_request("editMessageText", api_kwargs={**kw, "message_id": placeholder.message_id})
+                else:
+                    await bot_.do_api_request("sendRichMessage", api_kwargs=kw)
+                return
+            except TelegramError as e:
+                logger.warning("rich 消息发送失败，改用 classic：%s", e)
+        else:
+            logger.warning("rich 消息 %d 字符，超过上限，改用 classic", len(doc))
+    chunks = chunk_text(classic)
+    first = 0
+    if placeholder is not None:
+        await send_html(placeholder.edit_text, chunks[0])
+        first = 1
+    for c in chunks[first:]:
+        await send_html(lambda t, **kw: bot_.send_message(chat_id=chat_id, text=t, **kw), c)
 
 
 def strip_html(text: str) -> str:
@@ -1841,13 +2162,6 @@ def schedule_report(job_queue, chat_id: int):
         job_queue.run_repeating(send_auto_report, interval=REPORT_INTERVAL_SEC, first=30, chat_id=chat_id, name=name)
 
 
-async def reply_long(update: Update, placeholder, text: str):
-    chunks = chunk_text(text)
-    await send_html(placeholder.edit_text, chunks[0])
-    for c in chunks[1:]:
-        await send_html(update.message.reply_text, c)
-
-
 @restricted
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
@@ -1866,14 +2180,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @restricted
 async def check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("⏳ 正在查询中...")
-    await reply_long(update, msg, await build_report(max_age=10))
+    classic = await build_report(max_age=10)
+    await send_report(context.bot, update.effective_chat.id, await collect_sections(max_age=60), "📊 用量报告",
+                      classic, placeholder=msg)
     await push_sonde(await collect_sections(max_age=60))  # 刚查过，直接用缓存
 
 
 async def _single(update: Update, label: str, fn):
     msg = await update.message.reply_text(f"⏳ 正在查询 {label}...")
     section, _ = await run_provider(fn, label)
-    await reply_long(update, msg, section.text)
+    section.name = section.name or label
+    await send_report(update.get_bot(), update.effective_chat.id, [section], f"📊 {label}", section.text,
+                      placeholder=msg)
 
 
 @restricted
@@ -1933,10 +2251,9 @@ async def aliyun_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def send_auto_report(context: ContextTypes.DEFAULT_TYPE):
     report = await build_report("🔔 定时播报")
-    await push_sonde(await collect_sections(max_age=60))
-    chat_id = context.job.chat_id
-    for c in chunk_text(report):
-        await send_html(lambda t, **kw: context.bot.send_message(chat_id=chat_id, text=t, **kw), c)
+    sections = await collect_sections(max_age=60)
+    await push_sonde(sections)
+    await send_report(context.bot, context.job.chat_id, sections, "🔔 定时播报", report)
 
 
 @restricted

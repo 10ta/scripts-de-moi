@@ -108,6 +108,7 @@ All settings live in `/etc/traffic-bot.env` as `KEY="value"`. Restart after edit
 | `ALERT_THRESHOLDS` | ❌ | `80,95` | Alert steps (%) |
 | `ALERT_CHECK_MINUTES` | ❌ | `10` | How often thresholds are checked |
 | `REPORT_TZ` | ❌ | `America/New_York` | Time zone used for display |
+| `REPORT_STYLE` | ❌ | `rich` | `rich`: one quota table sorted by usage plus a collapsible block per provider (Telegram rich message); `classic`: the old long HTML message. Falls back to `classic` when the rich message is rejected. Alerts are always `classic` |
 | `PROVIDER_TIMEOUT_SEC` | ❌ | `90` | Per-provider query limit (s) |
 | `SLOW_CACHE_MIN` | ❌ | `60` | Cache for Cloudflare billing-period usage and the Oracle instance list (min) |
 | `BWH_API_KEY` / `BWH_VEID` | ❌ | — | BandwagonHost KiwiVM API |

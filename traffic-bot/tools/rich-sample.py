@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""播报改版打样：用 sendRichMessage 发两条样例（全部正常 / 有项越线），只看排版，数据是固定的。
-用法：python3 rich-sample.py [env 文件，默认 /etc/traffic-bot.env]
+"""消息改版打样：用 sendRichMessage 发样例，只看排版，数据是固定的。
+用法：python3 rich-sample.py [traffic] [warp] [cfst] [env 文件，默认 /etc/traffic-bot.env]
+不写名字 = warp + cfst（traffic-bot 的播报已经实装，发 /check 看真的）。每组两条：正常 / 有事件。
 只用标准库；token 放在 POST 地址里交给 urllib，不出现在命令行参数中。"""
 import json
 import sys
@@ -8,7 +9,9 @@ import time
 import urllib.error
 import urllib.request
 
-ENV = sys.argv[1] if len(sys.argv) > 1 else "/etc/traffic-bot.env"
+ARGS = sys.argv[1:]
+WANT = [a for a in ARGS if a in ("traffic", "warp", "cfst")] or ["warp", "cfst"]
+ENV = next((a for a in ARGS if a not in ("traffic", "warp", "cfst")), "/etc/traffic-bot.env")
 
 
 def load_env(path: str) -> dict:
@@ -136,6 +139,110 @@ HOT = "".join([
 ])
 
 
+# ---------------------------------------------------------------- warp-keeper
+# 结构：标题（结果 · 主机）→ 灰色时间和版本 → 结论或事件引用块 → 双栈表 → 折叠：账户、出口 IP → 页脚
+def stack_table(v6_bad=False):
+    v6 = ("<tr><td><b>IPv6</b></td><td><mark><b>❌ 不通</b></mark></td><td>—</td><td>—</td><td>8 ms</td></tr>" if v6_bad else
+          "<tr><td>IPv6</td><td>✅ WARP</td><td>LAX（US）</td><td>6 ms</td><td>8 ms</td></tr>")
+    return ("<table striped compact><tr><th>栈</th><th>状态</th><th>出口</th>"
+            f"<th{R}>延迟</th><th{R}>24h 均值</th></tr>"
+            "<tr><td>IPv4</td><td>✅ WARP</td><td>LAX（US）</td>"
+            f"<td{R}>6 ms</td><td{R}>7 ms</td></tr>" + v6.replace("<td>6 ms", f"<td{R}>6 ms")
+            .replace("<td>8 ms", f"<td{R}>8 ms").replace("<td>—</td><td>—", f"<td>—</td><td{R}>—") + "</table>")
+
+
+def warp_tail(v6_bad=False):
+    v6ip = "—" if v6_bad else "<code>2a09:bac1:76c0:1a98::26b:95</code>"
+    return ("<details><summary>🪪 <b>WARP 账户</b> · 已用 25 天 · 自动换号 0 次</summary>"
+            f"<table compact><tr><td>类型</td><td{R}>WARP</td></tr><tr><td>已用</td><td{R}>25 天</td></tr>"
+            f"<tr><td>自动换号</td><td{R}>0 次</td></tr><tr><td>重载 sing-box</td><td{R}>8 次</td></tr></table></details>"
+            "<details><summary>🌐 <b>出口 IP</b></summary>"
+            f"<table compact><tr><td>IPv4</td><td{R}><code>104.28.195.192</code></td></tr>"
+            f"<tr><td>IPv6</td><td{R}>{v6ip}</td></tr></table></details>")
+
+
+WARP_OK = "".join([
+    "<h3>📋 WARP 日报 · KOI2000.LA</h3>",
+    f"<footer>{NOW} · sing-box 1.15.0-alpha.18-ut · warp-keeper v1.3.0</footer>",
+    "<p>✅ <b>双栈正常</b> · 24 小时可用率 <b>100.0%</b>（651/651）· 7 天 100.0%</p>",
+    stack_table(), "<hr/>", warp_tail(),
+])
+
+WARP_BAD = "".join([
+    "<h3>❌ WARP 不可用 · KOI2000.LA</h3>",
+    f"<footer>{NOW} · warp-keeper v1.3.0</footer>",
+    "<blockquote><b>IPv6 不通，已持续 12 分钟</b><br>🛠 已重载 sing-box，下一轮还不通就自动换号</blockquote>",
+    stack_table(v6_bad=True),
+    "<p>📈 24 小时可用率 <b>98.2%</b>（639/651）· 7 天 99.7%</p>",
+    "<hr/>", warp_tail(v6_bad=True),
+    "<footer>💡 连续失败 3 轮会换号，两次换号至少间隔 6 小时</footer>",
+])
+
+
+# ---------------------------------------------------------------- cfst-ddns
+# 结构：标题（结果）→ 灰色流程与时间 → 结论（变化 / 原因）→ 当前 IP 一行表 → 前 5 名表（选用的行高亮）
+# → 折叠：筛选与参数 → 页脚
+def cur_table(colo, lat, loss, dl, note):
+    return ("<table compact><tr><th>当前</th>"
+            f"<th{R}>延迟</th><th{R}>丢包</th><th{R}>⬇ MB/s</th><th{R}>⬆ MB/s</th></tr>"
+            f"<tr><td><b>{colo}</b></td><td{R}>{lat} ms</td><td{R}>{loss}</td><td{R}><b>{dl}</b></td><td{R}>—</td></tr>"
+            f"</table><footer>{note}</footer>")
+
+
+def top5(pick, verb):
+    rows = [("1", "HKG", "56", "0.03", "6.82", "官方"), ("2", "NRT", "65", "0.05", "6.81", "种子"),
+            ("3", "NRT", "73", "0.25", "6.80", "官方"), ("4", "HKG", "57", "0.10", "6.80", "官方"),
+            ("5", "NRT", "72", "0.25", "6.22", "官方")]
+    out = []
+    for n, c, ms, loss, sp_, src in rows:
+        if n == pick:
+            c, sp_, src = f"<b>{c}</b>", f"<mark><b>{sp_}</b></mark>", f"<b>{src} ◀ {verb}</b>"
+        out.append(f"<tr><td>{n}</td><td>{c}</td><td{R}>{ms}</td><td{R}>{loss}</td><td{R}>{sp_}</td>"
+                   f"<td{R}>&lt;150</td><td>{src}</td></tr>")
+    return ("<table striped compact><caption>📊 前 5 名 · 按下载</caption>"
+            f"<tr><th>#</th><th>机房</th><th{R}>ms</th><th{R}>丢包</th><th{R}>MB/s</th><th{R}>段</th><th>来源</th></tr>"
+            + "".join(out) + "</table>")
+
+
+CFST_DETAILS = ("<details><summary>🔎 <b>筛选与参数</b> · 可连通 51 · 达标 47</summary>"
+                f"<table compact><tr><td>官方</td><td{R}>可连通 51（最低 57 ms）· 达标 47</td></tr>"
+                f"<tr><td>种子</td><td{R}>30 个 · 可连通 30 · 达标 28</td></tr>"
+                f"<tr><td>达标线</td><td{R}>延迟 ≤ 300 ms · 丢包 ≤ 0.25</td></tr>"
+                f"<tr><td>排名</td><td{R}>按下载 · 分段 150 ms</td></tr>"
+                f"<tr><td>每段候选</td><td{R}>官方 5 + 种子 3</td></tr>"
+                f"<tr><td>底线</td><td{R}>1 MB/s · 容差 10%</td></tr>"
+                f"<tr><td>切换门槛</td><td{R}>20% · 健康 80%</td></tr></table>"
+                "<footer>cfst -n 200 -t 4 -dn 8 -dt 8</footer></details>")
+CFST_FOOT = "<footer>SAT2621 · 用时 168 s · v2026.12.07</footer>"
+
+CFST_SAME = "".join([
+    "<h3>☑️ CFT 下行 · 优选 IP 无变化</h3>",
+    f"<footer>巡检 → 复测榜单 · {NOW}</footer>",
+    "<p>💡 第一名 6.82 MB/s，只比当前快 0%，未达切换门槛 20%</p>",
+    cur_table("NRT", "64.23", "0", "6.17", "排名用下载 6.81 MB/s · &lt;150 ms 段 · 种子"),
+    top5("2", "保持"),
+    "<p>🆚 官方最佳 6.82 · 种子最佳 6.81 MB/s</p>",
+    "<hr/>", CFST_DETAILS, CFST_FOOT,
+])
+
+CFST_NEW = "".join([
+    "<h3>🔄 CFT 下行 · 换到 HKG</h3>",
+    f"<footer>巡检 → 复测榜单 · {NOW}</footer>",
+    "<blockquote>🔀 机房 NRT ➜ <b>HKG</b> · 下载 <b>4.10 → 6.82 MB/s</b>（+66%）<br>"
+    "巡检时当前 IP 降到基准的 60%，复测后第一名超过切换门槛</blockquote>",
+    cur_table("HKG", "56.10", "0.03", "6.82", "排名用下载 6.82 MB/s · &lt;150 ms 段 · 官方"),
+    top5("1", "选用"),
+    "<p>🆚 官方最佳 6.82 · 种子最佳 6.81 MB/s</p>",
+    "<hr/>", CFST_DETAILS, CFST_FOOT,
+])
+
+SAMPLES = {
+    "traffic": (("播报 · 全部正常", NORMAL), ("播报 · 有项越线", HOT)),
+    "warp": (("warp · 日报", WARP_OK), ("warp · 不可用", WARP_BAD)),
+    "cfst": (("cfst · 无变化", CFST_SAME), ("cfst · 已更新", CFST_NEW)),
+}
+
+
 def main():
     env = load_env(ENV)
     token = env.get("BOT_TOKEN", "")
@@ -143,8 +250,9 @@ def main():
     if not token or not chat:
         sys.exit(f"{ENV} 里没有 BOT_TOKEN 或 ALLOWED_CHAT_IDS")
     url = f"https://api.telegram.org/bot{token}/sendRichMessage"
-    for name, html in (("全部正常", NORMAL), ("有项越线", HOT)):
-        body = json.dumps({"chat_id": int(chat), "rich_message": {"html": html}}).encode()
+    for name, html in [x for w in WANT for x in SAMPLES[w]]:
+        # skip_entity_detection：主机名（如 KOI2000.LA）不会被自动识别成链接
+        body = json.dumps({"chat_id": int(chat), "rich_message": {"html": html, "skip_entity_detection": True}}).encode()
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
