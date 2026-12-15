@@ -225,24 +225,68 @@ def get_komari(cfg):
     return best
 
 
-def komari_track(st, raw, cycle, bound=None):
-    """把 agent 的计数换算成「本账单月上行」，存在 st["komari"]。只累计增量，所以不依赖 agent 在几点轮换月度计数：
-    - 计数变小（agent 重启 / 月度轮换）：之后的读数从 0 起算，已经累计的不丢
-    - 新的账单月：从 0 开始；如果 agent 已经轮换过（读数比上次小），读数本身就是本月的
-    - 第一次接入：直接用读数（agent 的 totalUp 是本月上行），但不超过从月初到现在带宽能跑出的上限 bound"""
+def komari_track(st, raw, ts, cycle, cdt, bw_mbps=0):
+    """本账单月实时用量 = max(上一轮估算 + 本轮 Komari 增量, CDT)，存在 st["komari"]：
+    gb 是估算值（锚定到 CDT 的下界），real 是纯 Komari 增量累计（只用来算速率 / CDT 滞后）。
+
+    为什么是下界：CDT 读数 ≤ 读数那一刻的真实用量，之后加上的是本机真实增量（先加增量再和 CDT 取大，
+    增量和 CDT 不会重复计算），所以估算永远不会虚高 —— 不会误熔断。
+    - 第一次接入：以 CDT 为起点，不用 agent 的 totalUp 原值（agent 不按月轮换时那是开机以来的总量）
+    - 计数变小（agent 重启 / 月度轮换）：读数就是归零后的增量；已经累计的不丢
+    - 新的账单月：从 0 开始；agent 已经轮换（读数比上次小）就加上读数。月初 CDT 可能还显示上月总量，
+      要先看到 CDT 比上月最后的读数小，才开始和 CDT 取大，免得把上个月的用量带进新月份
+    - 增量超过实例出网带宽在这段时间里能跑出的量（agent 重装 / 统计的网卡变了）：本轮不计，记 skipped
+    返回 (估算 GiB, 本轮是否丢弃了增量)"""
     k = st.get("komari") or {}
+    last_raw, last_ts = k.get("raw"), k.get("ts")
     if k.get("cycle") != cycle:
-        if not k:
-            gb = min(raw, bound) if bound is not None else raw
-        else:
-            gb = raw if raw < k.get("raw", 0) else 0.0
-        k = {"cycle": cycle, "gb": gb}
+        prev = k.get("cdt") if k else None
+        d = raw if k and raw < k.get("raw", 0) else 0.0
+        k = {"cycle": cycle, "gb": 0.0, "real": 0.0, "prev_cdt": prev}
+    elif last_raw is None:
+        d = 0.0
     else:
-        d = raw - k.get("raw", 0)
-        k["gb"] += d if d >= 0 else raw
-    k["raw"] = raw
+        d = raw - last_raw if raw >= last_raw else raw
+    skipped = False
+    if d > 0 and bw_mbps and last_ts and ts:
+        cap = bw_mbps * 1e6 / 8 * max(ts - last_ts, 0) / GIB * 1.25 + 0.05
+        if d > cap:
+            k["skipped"] = k.get("skipped", 0) + 1
+            skipped, d = True, 0.0
+    k["gb"] = k.get("gb", 0.0) + d
+    k["real"] = k.get("real", 0.0) + d
+    prev = k.get("prev_cdt")
+    if prev is None or prev < 1 or cdt < prev:
+        k.pop("prev_cdt", None)  # 本月 CDT 已经归零过，之后一直可以取大
+        k["gb"] = max(k["gb"], cdt)
+    k.update({"raw": raw, "ts": ts, "cdt": cdt})
     st["komari"] = k
-    return k["gb"]
+    return k["gb"], skipped
+
+
+KHIST_SPAN, KHIST_STEP = 86400, 600  # Komari 累计值的历史：保留 24 小时、10 分钟一条，用来估算 CDT 滞后多久
+
+
+def khist_add(st, now, real):
+    kh = [h for h in st.get("khist", []) if now - h[0] <= KHIST_SPAN and h[1] <= real + 0.001]
+    if not kh or now - kh[-1][0] >= KHIST_STEP:
+        kh.append([now, round(real, 3)])
+    st["khist"] = kh
+    return kh
+
+
+def cdt_lag_min(khist, now, real, lead):
+    """CDT 落后多少分钟：估算比 CDT 多出的 lead GB，是 Komari 最近多久跑出来的。
+    lead 太小（没什么流量、或 CDT 刚补上）或者超出历史范围时算不出，返回 None"""
+    if lead < 0.5 or not khist:
+        return None
+    target = real - lead
+    if khist[0][1] > target:
+        return None
+    for t, v in reversed(khist):
+        if v <= target:
+            return round((now - t) / 60)
+    return None
 
 
 def apply_request(cfg, st):
@@ -381,7 +425,7 @@ def sonde_report(cfg, st):
     cycle_ok = st.get("cost_cycle") == bill_cycle(time.time())
     data = {k: st.get(k) for k in ("name", "status", "cls", "mode", "region", "used_gb", "quota_gb", "limit_gb",
                                    "rate_gbh", "locked", "cost_locked", "hold", "cost_limit", "currency", "fail",
-                                   "cdt_gb", "komari_gb", "komari_fresh")}
+                                   "cdt_gb", "komari_gb", "komari_fresh", "cdt_lag_min")}
     data["by_region"] = st.get("by_region") or {}
     data["cost"] = st.get("cost", 0.0) if cycle_ok else 0.0
     data["cost_error"] = scrub(st["cost_error"]) if st.get("cost_error") else ""
@@ -460,8 +504,8 @@ def check(cfg):
     cycle = bill_cycle(now)
     bw = float(inst.get("bw_out") or 0)
 
-    # ── Komari 实时流量：和 CDT 取大值。读不到时只剩 CDT（滞后），不会因此放行或开机
-    cdt_used, k_gb, k_fresh = used, None, False
+    # ── Komari 实时流量：锚定到 CDT 的估算（见 komari_track），和 CDT 取大值。读不到时只剩 CDT（滞后），不会因此放行或开机
+    cdt_used, k_gb, k_fresh, lag = used, None, False, None
     if cfg.komari_url and cfg.komari_uuid:
         try:
             got = get_komari(cfg)
@@ -469,9 +513,9 @@ def check(cfg):
                 events.append(f"✅ {tag} Komari 恢复，实时流量重新生效")
             st.pop("komari_error", None)
             if got:
-                start = datetime.strptime(cycle, "%Y-%m").replace(tzinfo=CN_TZ).timestamp()
-                komari_track(st, got[0], cycle, bw * 1e6 / 8 * (now - start) / GIB if bw else None)
-                st["komari"]["ts"] = got[1]
+                _, skipped = komari_track(st, got[0], got[1], cycle, cdt_used, bw)
+                if skipped:
+                    print(f"Komari 读数跳变超过带宽上限（{got[0]:.2f} GiB），本轮增量不计", file=sys.stderr)
         except Exception as e:
             st["komari_fail"] = st.get("komari_fail", 0) + 1
             st["komari_error"] = str(e)[:200]
@@ -480,6 +524,9 @@ def check(cfg):
         k = st.get("komari") or {}
         if k.get("cycle") == cycle:
             k_gb, k_fresh = k["gb"], now - k.get("ts", 0) <= KOMARI_FRESH
+            if k_fresh:
+                real = k.get("real", 0.0)
+                lag = cdt_lag_min(khist_add(st, now, real), now, real, k_gb - cdt_used)
     used = max(cdt_used, k_gb or 0.0)
 
     # ── 费用：每 COST_CHECK_MIN 分钟查一次账单（账单本身是小时级的，查太勤没意义）
@@ -505,13 +552,14 @@ def check(cfg):
     samples = [s for s in st.get("samples", []) if now - s[0] <= 7200 and s[1] <= cdt_used + 0.001]
     samples.append([now, round(cdt_used, 4)])
     rate = rate_per_hour(samples, now, bw)
-    if k_fresh:  # 有实时数据就用实时速率
-        ks = [s for s in st.get("ksamples", []) if now - s[0] <= 3600 and s[1] <= k_gb + 0.001]
-        ks.append([now, round(k_gb, 4)])
+    if k_fresh:  # 有实时数据就用实时速率。用纯 Komari 累计：估算值和 CDT 取大时会跳一截，不能拿来算速率
+        real = st["komari"].get("real", 0.0)
+        ks = [s for s in st.get("ksamples", []) if now - s[0] <= 3600 and s[1] <= real + 0.001]
+        ks.append([now, round(real, 4)])
         st["ksamples"] = ks[-15:]
         rate = rate_per_hour(ks, now, bw, span=3600, min_span=600)
     projected = used + rate * cfg.lookahead / 60
-    src = f"Komari 实时 {used:.2f} GB（CDT 还显示 {cdt_used:.2f} GB）" if k_gb is not None and k_gb > cdt_used \
+    src = f"实时估算 {used:.2f} GB（CDT 还显示 {cdt_used:.2f} GB）" if k_gb is not None and k_gb > cdt_used \
         else f"{used:.2f} GB"
     locked = st.get("locked", False)
     cost_locked = st.get("cost_lock") == cycle  # 费用熔断只在本账单月有效，换月自动失效
@@ -606,6 +654,7 @@ def check(cfg):
         "locked": locked, "samples": samples[-30:], "updated": now,
         "used_gb": round(used, 3), "by_region": {k: round(v, 3) for k, v in by_region.items()},
         "cdt_gb": round(cdt_used, 3), "komari_gb": None if k_gb is None else round(k_gb, 3), "komari_fresh": k_fresh,
+        "cdt_lag_min": lag,
         "rate_gbh": round(rate, 3), "quota_gb": cfg.quota, "limit_gb": cfg.limit, "cls": cfg.cls,
         "mode": cfg.mode, "instance": cfg.instance, "region": cfg.region,
         "status": status, "ip": inst["ip"], "name": inst["name"], "bw_out": inst.get("bw_out", 0),
@@ -620,6 +669,11 @@ def check(cfg):
     print(f"{datetime.now():%F %T} used={used:.3f}GB rate={rate:.2f}GB/h proj={projected:.2f} status={status} "
           f"locked={locked} cost={cost:.4f}{cur} cost_locked={cost_locked} hold={st.get('hold', False)}")
     return 0
+
+
+def fmt_lag(minutes):
+    """CDT 滞后时长：约 N 分钟 / 约 N.N 小时（不用 h:m 格式，免得被当成 IPv6 脱敏）"""
+    return f"约 {minutes:.0f} 分钟" if minutes < 90 else f"约 {minutes / 60:.1f} 小时"
 
 
 def format_report(st, now=None):
@@ -644,7 +698,8 @@ def format_report(st, now=None):
         f"{bar} {pct:.1f}%",
         f"已用 {used:.2f} / {quota:g} GB · 熔断线 {limit:g} GB · 余 {max(0, limit - used):.2f} GB",
         f"速率 {st.get('rate_gbh', 0):.2f} GB/h",
-        *([f"实时 {st['komari_gb']:.2f} GB（Komari）· CDT 口径 {st.get('cdt_gb', 0):.2f} GB"]
+        *([f"实时 {st['komari_gb']:.2f} GB（Komari）· CDT 口径 {st.get('cdt_gb', 0):.2f} GB"
+           + (f" · CDT 滞后{fmt_lag(st['cdt_lag_min'])}" if st.get("cdt_lag_min") is not None else "")]
           if st.get("komari_gb") is not None else []),
         f"{st.get('name') or st.get('instance')} · {st.get('status')} · {st.get('ip') or '无公网IP'}",
         f"守护 {guard}",

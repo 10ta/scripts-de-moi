@@ -41,7 +41,7 @@ Aliyun CDT gives 200 GB of free Hong Kong/overseas traffic a month (20 GB for ma
 ## ✨ Highlights
 
 - **Traffic fuse** — stops the instance (or adds a drop-all security-group rule) at 199 GB by default.
-- **Real-time traffic (Komari)** — CDT's API lags by hours (it once trailed by ~70 GB); with Komari configured the fuse uses the larger of CDT and the instance agent's monthly upload.
+- **Real-time traffic (Komari)** — CDT's API lags by hours (it once trailed by ~70 GB); with Komari configured the fuse uses a real-time estimate: the latest CDT reading that was ahead of the estimate plus the agent's upload since then. The report also shows roughly how far CDT trails.
 - **Early fuse** — projects the current rate 30 minutes ahead (Komari: last hour; CDT only: last 90 minutes).
 - **Cost fuse** — stops the instance when this month's bill reaches `COST_LIMIT` (default 5 USD), whatever the mode.
 - **Keep-alive** — restarts the instance after a spot reclaim or an accidental stop, after a 10-minute grace period that lets you send `/cdt hold` from Telegram; releases the fuse in the new month.
@@ -205,7 +205,7 @@ flowchart LR
 
 - **Runs on another machine** → a stopped instance cannot start itself.
 - **API failure means no action** → a failed query is never read as 0 GB; 3 failures in a row send one alert.
-- **Usage = max(CDT, Komari)** → Komari only ever raises the reading, so a Komari outage falls back to CDT and can never release a fuse or start the instance. The Komari counter is tracked as deltas, so when the agent rotates its monthly counter does not matter.
+- **Usage = max(CDT, Komari estimate)**, where the estimate is anchored to CDT: each round it is `max(previous estimate + Komari delta, CDT)`. CDT never exceeds true usage and the deltas are real upload, so the estimate is a lower bound — it cannot cause a false fuse. The first reading starts from CDT (an agent without monthly rotation reports upload since boot); in a new month the estimate is not anchored until CDT has dropped below last month's final reading; a delta larger than the instance bandwidth allows is skipped. Komari only ever raises the reading, so a Komari outage falls back to CDT and can never release a fuse or start the instance. The rate uses pure Komari deltas, so a CDT catch-up does not look like a traffic spike.
 - **The fuse lifts only in a new month** → an empty or low reading mid-month (API glitch, back-filled data) keeps the fuse on.
 - **State-changing calls are sent once** → a timed-out stop or start is not repeated; the next check sees the real state.
 - **Time budget** → if the traffic and instance queries take over 60 s, the bill query is skipped that round so the run finishes before systemd's 300 s timeout.
@@ -224,7 +224,7 @@ flowchart LR
 python3 -m unittest discover CDT-Management/tests
 ```
 
-Tests start a fake Aliyun API through `ALI_ENDPOINT_OVERRIDE`, so no account is needed. They cover the fuse, month change, single-attempt actions, failure counting, the Sonde heartbeat, the Komari reading (a fake Komari answers GET requests on the same server), the keep-alive grace period and Telegram hold requests.
+Tests start a fake Aliyun API through `ALI_ENDPOINT_OVERRIDE`, so no account is needed. They cover the fuse, month change, single-attempt actions, failure counting, the Sonde heartbeat, the Komari estimate (first reading, CDT anchoring, month change, bandwidth cap, rate, CDT lag; a fake Komari answers GET requests on the same server), the keep-alive grace period and Telegram hold requests.
 
 ## 📚 Documentation
 

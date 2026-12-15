@@ -1624,6 +1624,14 @@ def cdt_enabled() -> bool:
     return os.path.exists(CDT_STATE_PATH)
 
 
+def cdt_lag_text(st: dict) -> str:
+    """cdt-guard 估算的 CDT 滞后时长（算不出时为空）。不用 h:m 格式，免得被 scrub 当成 IPv6"""
+    m = st.get("cdt_lag_min")
+    if not isinstance(m, (int, float)):
+        return ""
+    return f" · 约 {m:.0f} 分钟" if m < 90 else f" · 约 {m / 60:.1f} 小时"
+
+
 def get_aliyun_data() -> Section:
     """读 cdt-guard 的状态快照（不调阿里云 API）。熔断/保活事件由 cdt-guard 自己推送，这里只做展示和额度告警"""
     title = hdr("🟧 Aliyun CDT")
@@ -1668,7 +1676,7 @@ def get_aliyun_data() -> Section:
     if st.get("komari_gb") is not None:  # cdt-guard 配了 Komari：实时读数 vs 滞后的 CDT 口径
         k_gb, c_gb = float(st["komari_gb"]), float(st.get("cdt_gb") or 0)
         lines.append(f"📡 实时 <b>{fmt_gb(k_gb)}</b>（Komari）· CDT 口径 {fmt_gb(c_gb)}"
-                     + (f" <i>滞后 {fmt_gb(k_gb - c_gb)}</i>" if k_gb - c_gb >= 1 else ""))
+                     + (f" <i>滞后 {fmt_gb(k_gb - c_gb)}{cdt_lag_text(st)}</i>" if k_gb - c_gb >= 1 else ""))
         notes.append(lines[-1])
     if st.get("komari_fail", 0) >= 3:
         lines.append(f"⚠️ <b>读不到 Komari，熔断只能靠滞后的 CDT 数据</b>：{esc(str(st.get('komari_error', ''))[:80])}")
@@ -1723,7 +1731,8 @@ def get_aliyun_data() -> Section:
           ("日均可用", fmt_gb(remain_to_limit / remain_days)),
           ("当前速率", f"{float(st.get('rate_gbh') or 0):.2f}GB/h")]
     if st.get("komari_gb") is not None:
-        kv.append(("实时 / CDT 口径", f"{fmt_gb(float(st['komari_gb']))} / {fmt_gb(float(st.get('cdt_gb') or 0))}"))
+        kv.append(("实时 / CDT 口径", f"{fmt_gb(float(st['komari_gb']))} / {fmt_gb(float(st.get('cdt_gb') or 0))}"
+                   + cdt_lag_text(st)))
     bill = ""
     if cost_pct is not None:
         cost, cur = float(st.get("cost") or 0), st.get("currency", "USD")

@@ -149,29 +149,62 @@ class GuardTest(unittest.TestCase):
         return guard.Config(env)
 
     @staticmethod
-    def report(gb):
-        return [{"network": {"totalUp": int(gb * guard.GIB)}, "updated_at": "2026-11-16T13:18:00.123456789Z"}]
+    def report(gb, ts=1794835200.0):
+        stamp = guard.datetime.fromtimestamp(ts, guard.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        return [{"network": {"totalUp": int(gb * guard.GIB)}, "updated_at": stamp}]
 
-    def test_komari_ahead_of_cdt_triggers_fuse(self):
-        """这次事故：CDT 还显示 140GB，Komari 已经 211GB —— 按 Komari 熔断关机，之后不再开机"""
-        cfg = self.komari_cfg()
-        guard.time.time = lambda: 1794835200.0  # 2026-11-16，固定「现在」，让上报算作新鲜
+    def run_at(self, cfg, now, komari_gb, cdt_gb, status="Running"):
+        """在固定的「现在」跑一轮 check；Komari 上报时间 = now - 60（算作新鲜）"""
+        guard.time.time = lambda: now
         try:
-            self.srv.komari = self.report(211)
-            self.srv.responses = {"ListCdtInternetTraffic": traffic(140.5), "DescribeInstances": instance("Running")}
+            self.srv.komari = self.report(komari_gb, now - 60)
+            self.srv.responses = {"ListCdtInternetTraffic": traffic(cdt_gb), "DescribeInstances": instance(status)}
             guard.check(cfg)
-            self.assertIn("StopInstance", self.srv.calls)
-            st = self.state()
-            self.assertTrue(st["locked"])
-            self.assertAlmostEqual(st["used_gb"], 211, places=1)
-            self.assertAlmostEqual(st["cdt_gb"], 140.5, places=1)
-            self.assertTrue(st["komari_fresh"])
-            self.srv.calls.clear()
-            self.srv.responses["DescribeInstances"] = instance("Stopped")
-            guard.check(cfg)
-            self.assertNotIn("StartInstance", self.srv.calls)
         finally:
             guard.time.time = __import__("time").time
+        return self.state()
+
+    def test_komari_ahead_of_cdt_triggers_fuse(self):
+        """这次事故：CDT 还显示 140GB，Komari 之后又跑了 71GB —— 按实时估算熔断关机，之后不再开机"""
+        cfg = self.komari_cfg()
+        t0 = 1794835200.0  # 2026-11-16
+        st = self.run_at(cfg, t0, 500, 140.5)  # 第一次接入：以 CDT 为起点，不用开机以来的 totalUp
+        self.assertNotIn("StopInstance", self.srv.calls)
+        self.assertAlmostEqual(st["used_gb"], 140.5, places=1)
+        st = self.run_at(cfg, t0 + 7200, 571, 140.5)  # 2 小时 71GB，没超过 100Mbps 的上限
+        self.assertIn("StopInstance", self.srv.calls)
+        self.assertTrue(st["locked"])
+        self.assertAlmostEqual(st["used_gb"], 211.5, places=1)
+        self.assertAlmostEqual(st["cdt_gb"], 140.5, places=1)
+        self.assertTrue(st["komari_fresh"])
+        self.srv.calls.clear()
+        self.run_at(cfg, t0 + 7500, 571, 140.5, "Stopped")
+        self.assertNotIn("StartInstance", self.srv.calls)
+
+    def test_komari_first_reading_since_boot_does_not_fuse(self):
+        """agent 不按月轮换时 totalUp 是开机以来的总量（含上个月）：不能直接当本月用量"""
+        st = self.run_at(self.komari_cfg(), 1794835200.0, 900, 20)
+        self.assertNotIn("StopInstance", self.srv.calls)
+        self.assertAlmostEqual(st["used_gb"], 20, places=1)
+
+    def test_cdt_catch_up_does_not_spike_rate(self):
+        """CDT 一次补上一大批：估算跟着抬到 CDT，但速率按 Komari 增量算，不会因此预测熔断"""
+        cfg = self.komari_cfg()
+        t0 = 1794835200.0
+        self.run_at(cfg, t0, 100, 10)
+        st = self.run_at(cfg, t0 + 600, 101, 185)
+        self.assertNotIn("StopInstance", self.srv.calls)
+        self.assertAlmostEqual(st["used_gb"], 185, places=1)
+        self.assertAlmostEqual(st["rate_gbh"], 6, places=1)
+
+    def test_cdt_lag_estimate(self):
+        cfg = self.komari_cfg()
+        t0 = 1794835200.0
+        for i in range(7):  # 每 10 分钟 1GB，CDT 一直停在起点
+            st = self.run_at(cfg, t0 + 600 * i, 100 + i, 10)
+        self.assertAlmostEqual(st["used_gb"], 16, places=1)
+        self.assertEqual(st["cdt_lag_min"], 60)
+        self.assertIn("CDT 滞后约 60 分钟", guard.format_report(st))
 
     def test_komari_error_falls_back_to_cdt(self):
         """Komari 读不到：不动作、不当成 0，照常按 CDT 判断"""
@@ -184,18 +217,37 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(st["komari_fail"], 1)
         self.assertAlmostEqual(st["used_gb"], 50, places=1)
 
-    def test_komari_track_counts_deltas(self):
+    def test_komari_track(self):
+        kt = lambda st, raw, ts, cycle, cdt, bw=0: guard.komari_track(st, raw, ts, cycle, cdt, bw)[0]
         st = {}
-        self.assertEqual(guard.komari_track(st, 100.0, "2026-11"), 100.0)  # 第一次接入：用读数
-        self.assertEqual(guard.komari_track(st, 110.0, "2026-11"), 110.0)
-        self.assertEqual(guard.komari_track(st, 3.0, "2026-11"), 113.0)    # agent 重启计数归零：不丢已累计的
-        self.assertEqual(guard.komari_track(st, 5.0, "2026-11"), 115.0)
-        self.assertEqual(guard.komari_track(st, 9.0, "2026-12"), 0.0)      # 新月份、agent 还没轮换：从 0 起
-        self.assertEqual(guard.komari_track(st, 12.0, "2026-12"), 3.0)
-        self.assertEqual(guard.komari_track(st, 1.0, "2026-12"), 4.0)      # agent 轮换：之后从 0 起算
-        st2 = {"komari": {"cycle": "2026-11", "gb": 200.0, "raw": 200.0}}
-        self.assertEqual(guard.komari_track(st2, 2.0, "2026-12"), 2.0)     # 换月前 agent 已轮换：读数就是本月的
-        self.assertEqual(guard.komari_track({}, 500.0, "2026-11", bound=30.0), 30.0)  # 第一次接入不超过带宽上限
+        self.assertEqual(kt(st, 500.0, 0, "2026-11", 140.0), 140.0)   # 第一次接入：以 CDT 为起点
+        self.assertEqual(kt(st, 510.0, 600, "2026-11", 140.0), 150.0)  # CDT 没动：加 Komari 增量
+        self.assertEqual(kt(st, 512.0, 1200, "2026-11", 160.0), 160.0)  # CDT 补上来超过估算：抬到 CDT
+        self.assertEqual(kt(st, 3.0, 1800, "2026-11", 160.0), 163.0)   # agent 重启计数归零：读数就是增量
+        self.assertEqual(st["komari"]["real"], 15.0)                   # 纯 Komari 累计不含 CDT 的抬升
+        # 多台实例共用一个池：CDT 里有别的实例的流量，本机最近的流量叠加上去
+        self.assertEqual(kt(st, 8.0, 2400, "2026-11", 163.0), 168.0)
+        # 增量超过带宽能跑出的量（100Mbps × 10 分钟 ≈ 8.7GB）：本轮不计
+        got = guard.komari_track(st, 60.0, 3000, "2026-11", 163.0, 100)
+        self.assertEqual(got, (168.0, True))
+        self.assertEqual(st["komari"]["skipped"], 1)
+        self.assertEqual(kt(st, 61.0, 3600, "2026-11", 163.0, 100), 169.0)  # 之后按新基准继续累计
+
+        # 换月：CDT 还显示上个月的总量，不能带进新月份；看到 CDT 归零后才和它取大
+        st = {"komari": {"cycle": "2026-11", "gb": 199.0, "raw": 300.0, "ts": 0, "cdt": 199.0}}
+        self.assertEqual(kt(st, 301.0, 300, "2026-12", 199.0), 0.0)     # agent 还没轮换：从 0 起
+        self.assertEqual(kt(st, 302.0, 600, "2026-12", 199.0), 1.0)
+        self.assertEqual(kt(st, 303.0, 900, "2026-12", 0.5), 2.0)
+        self.assertEqual(kt(st, 303.0, 1200, "2026-12", 3.0), 3.0)      # CDT 已归零过，之后照常取大
+        self.assertEqual(kt(st, 1.0, 1500, "2026-12", 3.0), 4.0)        # agent 轮换：读数就是增量
+        st2 = {"komari": {"cycle": "2026-11", "gb": 200.0, "raw": 200.0, "ts": 0, "cdt": 195.0}}
+        self.assertEqual(kt(st2, 2.0, 300, "2026-12", 195.0), 2.0)      # 换月前 agent 已轮换：读数就是本月的
+
+    def test_cdt_lag_min(self):
+        kh = [[0, 0.0], [600, 1.0], [1200, 2.0], [1800, 3.0]]
+        self.assertEqual(guard.cdt_lag_min(kh, 2400, 4.0, 2.0), 20)
+        self.assertIsNone(guard.cdt_lag_min(kh, 2400, 4.0, 0.3))   # 领先太少：算不出
+        self.assertIsNone(guard.cdt_lag_min(kh, 2400, 4.0, 10.0))  # 超出历史范围
 
     def test_parse_ts(self):
         self.assertEqual(guard._parse_ts("2026-11-16T12:00:00.123456789Z"), 1794830400.0)

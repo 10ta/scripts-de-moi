@@ -107,13 +107,14 @@ class AliyunCdtTest(unittest.TestCase):
     def test_shows_realtime_vs_cdt(self):
         st = {"used_gb": 211.0, "cdt_gb": 140.5, "komari_gb": 211.0, "quota_gb": 200, "limit_gb": 199,
               "cls": "international", "mode": "stop", "locked": True, "status": "Stopped", "name": "hk",
-              "updated": time.time()}
+              "updated": time.time(), "cdt_lag_min": 250}
         with open(self.state, "w") as f:
             self.json.dump(st, f)
         with mock.patch.object(bot, "CDT_STATE_PATH", self.state):
             text = bot.get_aliyun_data().text
         self.assertIn("Komari", text)
         self.assertIn("滞后", text)
+        self.assertIn("约 4.2 小时", text)
         self.assertIn("流量熔断", text)
 
     def test_hold_command_writes_request(self):
