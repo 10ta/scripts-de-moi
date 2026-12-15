@@ -20,7 +20,7 @@
 #   · 一条规则：这个入站的流量全部走上面的 endpoint
 # sing-box 按文件名合并目录里的所有 .json，主配置一行不用改。
 # 配置在 /etc/warp-keeper.env，状态在 /var/lib/warp-keeper/。
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -uo pipefail
@@ -463,49 +463,83 @@ stack_line() {   # IPv4 一行：状态 · 出口机房 · 延迟 · 出口 IP
   esac
 }
 
-# ---------- Telegram ----------
+# ---------- Telegram（rich message：标题 → 灰色时间 → 结论 / 事件引用块 → 双栈表 → 折叠：账户、出口 IP）----------
 KIND="" ACTION="" REASON="" NOTE="" FORCE_TG=""
-tg_send() {   # tg_send HTML
-  local msg resp why
+RA=' align="right"'
+tg_api() {   # tg_api 方法 [curl 参数...]；token 经标准输入交给 curl，不出现在命令行里
+  local m=$1; shift
+  printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TG_BOT_TOKEN" "$m" \
+    | curl -sS -m 15 -K - --data-urlencode "chat_id=${TG_CHAT_ID}" "$@" 2>&1
+}
+# rich 文档 → 纯文本（rich 发不出去时的退路）
+rich_plain() {
+  sed -E -e 's#</(h3|p|tr|footer|blockquote|summary|table)>|<br>|<hr/>#\n#g' -e 's#</t[dh]>#  #g' -e 's/<[^>]*>//g' \
+         -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' <<<"$1" | sed '/^ *$/d'
+}
+tg_send() {   # tg_send rich-HTML
+  local msg resp why s
   [[ -n "$TG_BOT_TOKEN" && -n "$TG_CHAT_ID" ]] || return 0
   msg=$(scrub "$1")
   # 唯一例外：WARP 出口 IP（Cloudflare 的地址，不是本机的）。scrub 之后再放回来，等宽显示方便复制
-  local s; for s in 4 6; do msg=${msg//"⟦IP$s⟧"/"<code>${P_IP[$s]:-}</code>"}; done
-  resp=$(curl -sS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-    --data-urlencode "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${msg}" \
-    -d parse_mode=HTML -d disable_web_page_preview=true 2>&1) || true
+  for s in 4 6; do msg=${msg//"⟦IP$s⟧"/"<code>${P_IP[$s]:-}</code>"}; done
+  # skip_entity_detection：主机名（如 xxx.LA）不被识别成链接
+  resp=$(tg_api sendRichMessage --data-urlencode "rich_message=$(jq -nc --arg h "$msg" '{html: $h, skip_entity_detection: true}')") || true
   if jq -e '.ok' >/dev/null 2>&1 <<<"$resp"; then log "已发送 Telegram 消息"; return 0; fi
   why=$(jq -r '.description // empty' <<<"$resp" 2>/dev/null)
-  warn "Telegram 发送失败：${why:-${resp:0:200}}"
-  if [[ "$why" == *"parse entities"* ]]; then   # 格式出错时去掉标签再发一次，别把告警丢了
-    msg=$(sed -e 's/<[^>]*>//g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' <<<"$msg")
-    curl -sS -m 15 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-      --data-urlencode "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${msg}" -d disable_web_page_preview=true >/dev/null 2>&1 \
-      && log "已改用纯文本重发"
-  fi
+  warn "Telegram rich 消息发送失败：${why:-${resp:0:200}}，改发纯文本"
+  resp=$(tg_api sendMessage --data-urlencode "text=$(rich_plain "$msg")" -d disable_web_page_preview=true) || true
+  jq -e '.ok' >/dev/null 2>&1 <<<"$resp" && { log "已改用纯文本重发"; return 0; }
+  return 1
 }
-body_lines() {   # 引用块里的内容：每个栈一行 + 可用率 + 账户
-  local s a b out="" up24 up7
-  for s in $(stacks); do out+="$(h "$(stack_line "$s" tg)")"$'\n'; done
-  read -r a b <<<"$(uptime_of 86400)"; up24="$(pct "$a" "$b")（${a}/${b}）"
-  read -r a b <<<"$(uptime_of $((7 * 86400)))"; up7=$(pct "$a" "$b")
-  out+="📈 可用率 24 小时 <b>${up24}</b> · 7 天 ${up7}"$'\n'
-  out+="🪪 $(acct_label) 账户 · 已用 $(acct_days) 天 · 自动换号 ${RENEW_TOTAL} 次"
-  (( RENEW_TOTAL )) && out+="（上次 $(ago "$LAST_RENEW")）"
-  printf '%s' "$out"
+stack_row() {   # 双栈表的一行：栈 · 状态 · 出口 · 延迟 · 24 小时均值；不通的那行加粗高亮
+  local s=$1 w=${P_WARP[$1]:-} st out="—" rtt="—" avg
+  avg=$(avg_rtt "$s" 86400); avg=${avg:+$avg ms}
+  case "$w" in
+    plus|on) st="✅ WARP"; [[ $w == plus ]] && st="✅ WARP+"
+             out="$(h "${P_COLO[$s]:-?}（${P_LOC[$s]:-?}）")"; rtt="$(h "${P_RTT[$s]:-?}") ms" ;;
+    off) st="<mark><b>⚠️ 不是 WARP</b></mark>"; out=$(h "${P_COLO[$s]:-?}") ;;
+    *)   st="<mark><b>❌ 不通</b></mark>" ;;
+  esac
+  local name="IPv$s"; [[ $w == plus || $w == on ]] || name="<b>IPv$s</b>"
+  printf '<tr><td>%s</td><td>%s</td><td>%s</td><td%s>%s</td><td%s>%s</td></tr>' "$name" "$st" "$out" "$RA" "$rtt" "$RA" "${avg:-—}"
+}
+stack_table() {
+  local s rows=""
+  for s in $(stacks); do rows+=$(stack_row "$s"); done
+  printf '<table striped compact><tr><th>栈</th><th>状态</th><th>出口</th><th%s>延迟</th><th%s>24h 均值</th></tr>%s</table>' "$RA" "$RA" "$rows"
+}
+uptime_text() {   # 24 小时可用率 99.5%（650/653）· 7 天 99.9%
+  local a b up24
+  read -r a b <<<"$(uptime_of 86400)"; up24="<b>$(pct "$a" "$b")</b>（${a}/${b}）"
+  read -r a b <<<"$(uptime_of $((7 * 86400)))"
+  echo "24 小时可用率 ${up24} · 7 天 $(pct "$a" "$b")"
+}
+detail_blocks() {   # 折叠：账户、出口 IP（IP 先写占位符，tg_send 在 scrub 之后换回来）
+  local s ips="" renew="${RENEW_TOTAL} 次"
+  (( RENEW_TOTAL )) && renew+="（上次 $(ago "$LAST_RENEW")）"
+  printf '<details><summary>🪪 <b>%s 账户</b> · 已用 %s 天 · 自动换号 %s 次</summary>' "$(acct_label)" "$(acct_days)" "$RENEW_TOTAL"
+  printf '<table compact><tr><td>类型</td><td%s>%s</td></tr><tr><td>已用</td><td%s>%s 天</td></tr>' "$RA" "$(acct_label)" "$RA" "$(acct_days)"
+  printf '<tr><td>自动换号</td><td%s>%s</td></tr><tr><td>重载 sing-box</td><td%s>%s 次</td></tr></table></details>' "$RA" "$renew" "$RA" "$RELOAD_TOTAL"
+  for s in $(stacks); do [[ -n "${P_IP[$s]:-}" ]] && ips+="<tr><td>IPv$s</td><td${RA}>⟦IP$s⟧</td></tr>"; done
+  [[ -n "$ips" ]] && printf '<details><summary>🌐 <b>出口 IP</b></summary><table compact>%s</table></details>' "$ips"
+  return 0
+}
+stacks_ok() {   # 所有栈都走 WARP
+  local s; for s in $(stacks); do [[ ${P_WARP[$s]:-} == on || ${P_WARP[$s]:-} == plus ]] || return 1; done
 }
 notify() {
-  local title msg send="" repeat=$(( TG_REPEAT_HOURS * 3600 ))
+  local title msg box="" send="" repeat=$(( TG_REPEAT_HOURS * 3600 )) n
   [[ "$TG_NOTIFY" == off ]] && return 0
+  n=$(h "$WARP_NAME")
   case "$KIND" in
-    ok)        title="🩺 <b>WARP · $(h "$WARP_NAME") · 正常</b>" ;;
-    recovered) title="✅ <b>WARP · $(h "$WARP_NAME") · 已恢复</b>" ;;
-    init)      title="🆕 <b>WARP · $(h "$WARP_NAME") · 已部署</b>" ;;
-    renewed)   title="🔄 <b>WARP · $(h "$WARP_NAME") · 已换号</b>" ;;
-    plus)      title="⭐ <b>WARP · $(h "$WARP_NAME") · 已升级 WARP+</b>" ;;
-    sbdown)    title="⛔ <b>WARP · $(h "$WARP_NAME") · sing-box 没在运行</b>" ;;
-    netdown)   title="📴 <b>WARP · $(h "$WARP_NAME") · 本机断网</b>" ;;
-    *)         title="❌ <b>WARP · $(h "$WARP_NAME") · 不可用</b>" ;;
+    ok)        title="🩺 WARP 正常 · $n" ;;
+    recovered) title="✅ WARP 已恢复 · $n" ;;
+    init)      title="🆕 WARP 已部署 · $n" ;;
+    renewed)   title="🔄 WARP 已换号 · $n" ;;
+    plus)      title="⭐ WARP 已升级 WARP+ · $n" ;;
+    sbdown)    title="⛔ sing-box 没在运行 · $n" ;;
+    netdown)   title="📴 本机断网 · $n" ;;
+    *)         title="❌ WARP 不可用 · $n" ;;
   esac
   # change：出问题、做了自愈动作、故障类型变了；故障一直没好就每隔 TG_REPEAT_HOURS 小时提醒一次。
   # 正常（ok）不发——恢复的那一次已经发过「已恢复」
@@ -513,13 +547,15 @@ notify() {
   elif [[ "$KIND" != ok && "$KIND" != "$LAST_KIND" ]]; then send=1
   elif [[ "$KIND" != ok && "$KIND" != recovered ]] && (( NOW - LAST_ALERT >= repeat )); then send=1; fi
   [[ -n "$send" ]] || return 0
-  msg="$title"
-  [[ -n "$ACTION" ]] && msg+=$'\n'"🛠 $(h "$ACTION")"
-  [[ -n "$REASON" ]] && msg+=$'\n'"⚠️ <b>$(h "$REASON")</b>"
-  (( FAIL_SINCE > 0 && NOW - FAIL_SINCE >= 60 )) && [[ "$KIND" != ok && "$KIND" != recovered ]] && msg+=$'\n'"⏳ 已持续 $(ago "$FAIL_SINCE" | sed 's/ *前//')"
-  msg+=$'\n'"<blockquote>$(body_lines)</blockquote>"
-  [[ -n "$NOTE" ]] && msg+=$'\n'"💡 $(h "$NOTE")"
-  msg+=$'\n'"<i>🖥 $(h "$HOST") · $(date '+%m-%d %H:%M') · warp-keeper v${VERSION}</i>"
+  msg="<h3>${title}</h3><footer>$(date '+%m-%d %H:%M') · 🖥 $(h "$HOST") · warp-keeper v${VERSION}</footer>"
+  [[ -n "$REASON" ]] && box="<b>$(h "$REASON")</b>"
+  (( FAIL_SINCE > 0 && NOW - FAIL_SINCE >= 60 )) && [[ "$KIND" != ok && "$KIND" != recovered ]] \
+    && box+="${box:+ · }已持续 $(ago "$FAIL_SINCE" | sed 's/ *前//')"
+  [[ -n "$ACTION" ]] && box+="${box:+<br>}🛠 $(h "$ACTION")"
+  if [[ -n "$box" ]]; then msg+="<blockquote>${box}</blockquote>"
+  elif stacks_ok; then msg+="<p>✅ <b>全部走 WARP</b></p>"; fi
+  msg+="$(stack_table)<p>📈 $(uptime_text)</p><hr/>$(detail_blocks)"
+  [[ -n "$NOTE" ]] && msg+="<footer>💡 $(h "$NOTE")</footer>"
   tg_send "$msg" && LAST_ALERT=$NOW
 }
 summary_due() {   # 每天 TG_SUMMARY_HOUR 点后的第一次检查发日报
@@ -527,12 +563,11 @@ summary_due() {   # 每天 TG_SUMMARY_HOUR 点后的第一次检查发日报
   (( 10#$(date +%H) >= 10#$TG_SUMMARY_HOUR )) && [[ "$LAST_SUMMARY_DAY" != "$(date +%F)" ]]
 }
 send_summary() {
-  local msg r4 r6
-  r4=$(avg_rtt 4 86400); r6=$(avg_rtt 6 86400)
-  msg="📋 <b>WARP · $(h "$WARP_NAME") · 日报</b>"
-  msg+=$'\n'"<blockquote>$(body_lines)</blockquote>"
-  msg+=$'\n'"⏱ 24 小时平均延迟：IPv4 ${r4:-–} ms · IPv6 ${r6:-–} ms · 重载 ${RELOAD_TOTAL} 次"
-  msg+=$'\n'"<i>🖥 $(h "$HOST") · sing-box $(h "$(sb_version)") · warp-keeper v${VERSION}</i>"
+  local msg head
+  msg="<h3>📋 WARP 日报 · $(h "$WARP_NAME")</h3>"
+  msg+="<footer>$(date '+%m-%d %H:%M') · 🖥 $(h "$HOST") · sing-box $(h "$(sb_version)") · warp-keeper v${VERSION}</footer>"
+  if stacks_ok; then head="✅ <b>全部走 WARP</b>"; else head="⚠️ <b>有栈没走 WARP</b>"; fi
+  msg+="<p>${head} · $(uptime_text)</p>$(stack_table)<hr/>$(detail_blocks)"
   tg_send "$msg" && LAST_SUMMARY_DAY=$(date +%F)
 }
 

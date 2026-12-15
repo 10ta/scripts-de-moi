@@ -18,7 +18,7 @@
 #   API 请求   api.cloudflare.com、api.telegram.org（需要解析域名）→ 可经 API_PROXY 走代理
 set -euo pipefail
 
-VERSION="2026.12.07"
+VERSION="2026.12.14"
 SELF=$(readlink -f "$0")
 MODE_ARG="${1:-auto}"                    # 模式，可带实例：full / full:cft-down
 MODE=${MODE_ARG%%:*}
@@ -476,38 +476,66 @@ age_text() {
   elif (( d < 86400 )); then echo "（$(( d / 3600 )) 小时前）"
   else echo "（$(( d / 86400 )) 天前）"; fi
 }
-# 当前 IP 一行（HTML）：🕒 延迟 · 丢包 · ⬇ 下载 · ⬆ 上传，排名用的那项加粗
-cur_line() {
-  local lat dl ul b1="" b2="" bd="" bdd="" bu="" buu=""
-  case "$RANK_BY" in latency) b1="<b>"; b2="</b>" ;; download) bd="<b>"; bdd="</b>" ;; upload) bu="<b>"; buu="</b>" ;;
-    mixed) bd="<b>"; bdd="</b>"; bu="<b>"; buu="</b>" ;; esac
-  if [[ "$CUR_LOSS" == 1 && -z "$CUR_LAT" ]]; then lat="🕒 本轮连不上 · 丢包 1"
-  elif [[ -n "$CUR_LAT" ]]; then lat="🕒 ${b1}$(h "$CUR_LAT") ms${b2} · 丢包 $(h "${CUR_LOSS:-?}")$(age_text "$CUR_LAT_TS")"
-  else lat="🕒 —"; fi
-  if [[ -n "$CUR_DL" ]]; then dl="⬇ ${bd}$(h "$CUR_DL")${bdd}$(age_text "$CUR_DL_TS")"; else dl="⬇ —"; fi
-  if [[ -n "$CUR_UL" ]]; then ul="⬆ ${bu}$(h "$CUR_UL")${buu}$(age_text "$CUR_UL_TS")"; else ul="⬆ —"; fi
-  echo "$lat · $dl · $ul MB/s"
+# ---------- 简报版式（Telegram rich message）----------
+# 标题（结果）→ 灰色流程与时间 → 结论（引用块 / 💡）→ 当前 IP 一行表 → 前 5 名表 → 折叠：筛选与参数 → 页脚
+RA=' align="right"'
+# 当前解析的 IP：一行带表头的小表（延迟 · 丢包 · ⬇ · ⬆），排名用的那项加粗；本轮没测的标出多久前测的
+cur_table() {
+  local lat loss dl ul bl="" bd="" bu=""
+  case "$RANK_BY" in latency) bl=1 ;; download) bd=1 ;; upload) bu=1 ;; mixed) bd=1; bu=1 ;; esac
+  _b() { [[ -n "$1" ]] && echo "<b>$2</b>" || echo "$2"; }
+  if [[ "$CUR_LOSS" == 1 && -z "$CUR_LAT" ]]; then lat="<b>连不上</b>"; loss="1"
+  elif [[ -n "$CUR_LAT" ]]; then lat="$(_b "$bl" "$(h "$CUR_LAT") ms")$(age_text "$CUR_LAT_TS")"; loss=$(h "${CUR_LOSS:-?}")
+  else lat="—"; loss="—"; fi
+  if [[ -n "$CUR_DL" ]]; then dl="$(_b "$bd" "$(h "$CUR_DL")")$(age_text "$CUR_DL_TS")"; else dl="—"; fi
+  if [[ -n "$CUR_UL" ]]; then ul="$(_b "$bu" "$(h "$CUR_UL")")$(age_text "$CUR_UL_TS")"; else ul="—"; fi
+  printf '<table compact><tr><th>当前</th><th%s>延迟</th><th%s>丢包</th><th%s>⬇ MB/s</th><th%s>⬆ MB/s</th></tr>' "$RA" "$RA" "$RA" "$RA"
+  printf '<tr><td><b>%s</b></td><td%s>%s</td><td%s>%s</td><td%s>%s</td><td%s>%s</td></tr></table>' \
+    "$(h "${CUR_COLO:-?}")" "$RA" "$lat" "$RA" "$loss" "$RA" "$dl" "$RA" "$ul"
 }
 
-top_table() {   # 前 5 名，等宽表格；用排名 + 机房代码代替 IP，标出这次选用的和原来的
-  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v rk="$RANK_BY" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" '
+top_table() {   # 前 5 名（HTML 表格）；用排名 + 机房代码代替 IP，选用 / 保持的那行加粗、速度高亮，原来的标「原」
+  local by="${METRIC:+按${METRIC}}"; [[ "$RANK_BY" == mixed ]] && by="按上下行短板"
+  awk -F, -v s="$LATENCY_SPLIT" -v m="$METRIC" -v rk="$RANK_BY" -v pick="$IP" -v cur="$OLD_IP" -v kind="$KIND" \
+      -v by="$by" -v R="$RA" '
+    function td(x) { return "<td" R ">" x "</td>" }
     FILENAME == ARGV[1] { lab[$1] = $2; next }
-    FNR == 1 { g = (s + 0 > 0) ? "   段 " : ""
-               if (rk == "mixed") printf "%-2s %-2s %5s %5s %5s %5s%s  来源\n", "#", "机房", "ms", "loss", "⬇", "⬆", g
-               else if (m != "") printf "%-2s %-2s %5s %5s %6s%s  来源\n", "#", "机房", "ms", "loss", "MB/s", g
-               else         printf "%-2s %-2s %5s %5s%s  来源\n", "#", "机房", "ms", "loss", g
-               next }
+    FNR == 1 { printf "<table striped compact><caption>📊 前 5 名%s</caption><tr><th>#</th><th>机房</th><th%s>ms</th><th%s>丢包</th>", (by != "" ? " · " by : ""), R, R
+               if (rk == "mixed") printf "<th%s>⬇</th><th%s>⬆</th>", R, R
+               else if (m != "") printf "<th%s>MB/s</th>", R
+               if (s + 0 > 0) printf "<th%s>段</th>", R
+               printf "<th>来源</th></tr>"; next }
     FNR <= 6 {
       cc = $7; sub(/\r$/, "", cc); if (cc == "" || cc == "N/A") cc = "?"
-      g = (s + 0 > 0) ? (($5 + 0 < s + 0) ? "  <" s : "  ≥" s) : ""
       l = ($1 in lab) ? lab[$1] : "官方"
       if (l ~ /^种子/) l = (l ~ /\(段外\)$/) ? "种子（段外）" : "种子"
-      mk = ""
-      if (kind != "failed" && $1 == pick) mk = (pick == cur) ? "  ◀ 保持" : "  ◀ 选用"
-      else if ($1 == cur) mk = "  ◀ 原"
-      if (rk == "mixed") printf "%-2d %-4s %5.0f %5.2f %5.1f %5.1f%s  %s%s\n", FNR - 1, cc, $5, $4, $6, $9, g, l, mk
-      else if (m != "") printf "%-2d %-4s %5.0f %5.2f %6.2f%s  %s%s\n", FNR - 1, cc, $5, $4, $6, g, l, mk
-      else         printf "%-2d %-4s %5.0f %5s%s  %s%s\n", FNR - 1, cc, $5, $4, g, l, mk }' "$WORK/origin.map" "$WORK/result.csv" 2>/dev/null
+      hot = (kind != "failed" && $1 == pick); mk = ""
+      if (hot) mk = (pick == cur) ? " ◀ 保持" : " ◀ 选用"; else if ($1 == cur) mk = " ◀ 原"
+      sp = ""
+      if (rk == "mixed") sp = sprintf("%.1f", $6) "|" sprintf("%.1f", $9); else if (m != "") sp = sprintf("%.2f", $6)
+      if (hot) { cc = "<b>" cc "</b>"; l = "<b>" l mk "</b>" } else l = l mk
+      printf "<tr><td>%d</td><td>%s</td>%s%s", FNR - 1, cc, td(sprintf("%.0f", $5)), td(sprintf("%.2f", $4))
+      if (sp != "") { n = split(sp, a, "|"); for (i = 1; i <= n; i++) printf "%s", td(hot ? "<mark><b>" a[i] "</b></mark>" : a[i]) }
+      if (s + 0 > 0) printf "%s", td(($5 + 0 < s + 0) ? "&lt;" s : "≥" s)
+      printf "<td>%s</td></tr>", l }
+    END { if (FNR > 1) printf "</table>" }' "$WORK/origin.map" "$WORK/result.csv" 2>/dev/null
+}
+
+# 参数一行 → 键值表：「分段 150ms」拆成 键「分段」值「150ms」；没有空格的（如「按下载」）算作「排名」
+brief_kv() {
+  local item k v out=""
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    if [[ "$item" == *" "* ]]; then k=${item%% *}; v=${item#* }; else k="排名"; v=$item; fi
+    out+="<tr><td>$(h "$k")</td><td${RA}>$(h "$v")</td></tr>"
+  done < <(sed 's/ · /\n/g' <<<"$1")
+  [[ -n "$out" ]] && echo "<table compact>${out}</table>"
+}
+
+# rich 文档 → 纯文本（rich 发不出去时的退路）：块级标签换行，单元格之间空格，其余标签去掉
+rich_plain() {
+  sed -E -e 's#</(h3|p|tr|caption|footer|blockquote|summary|table)>|<br>|<hr/>#\n#g' -e 's#</t[dh]>#  #g' -e 's/<[^>]*>//g' \
+         -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' <<<"$1" | sed '/^ *$/d'
 }
 
 # 发一条 Telegram 消息。bot token 经标准输入交给 curl（-K -），不出现在命令行里（/proc/*/cmdline 谁都能读）
@@ -518,6 +546,14 @@ tg_send() {   # tg_send 正文 [额外 curl 参数...]
   printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_BOT_TOKEN" \
     | curl "${cb[@]}" -K - --data-urlencode "chat_id=${TG_CHAT_ID}" --data-urlencode "text=${text}" \
         -d disable_web_page_preview=true "$@" 2>&1
+}
+
+# 发 rich message（Bot API 10.1 sendRichMessage）；skip_entity_detection：主机名不被识别成链接
+tg_rich() {   # tg_rich HTML
+  local cb=("${CURL_BASE[@]}"); [[ -n "$QUICK" ]] && cb+=(--retry 0 -m 10)
+  printf 'url = "https://api.telegram.org/bot%s/sendRichMessage"\n' "$TG_BOT_TOKEN" \
+    | curl "${cb[@]}" -K - --data-urlencode "chat_id=${TG_CHAT_ID}" \
+        --data-urlencode "rich_message=$(jq -nc --arg h "$1" '{html: $h, skip_entity_detection: true}')" 2>&1
 }
 
 # 同一个失败原因 FAIL_QUIET 秒内只通知一次（原因里的数字不算，比如「扫描的 3 个 IP」和「扫描的 5 个 IP」算同一个）。
@@ -551,73 +587,65 @@ notify() {
     [[ "$TG_NOTIFY" == change && "$KIND" == unchanged && -z "$DEGRADED" ]] && return 0
   fi
 
-  local l msg box stat top det resp cmp brief
+  local l title msg box="" stat="" top cmp brief kv resp why
   l=$(h "$TARGET_LABEL")
   case "$KIND" in
-    updated)   msg="🔄 <b>${l} · 优选 IP 已更新</b>"; [[ -n "$DEGRADED" ]] && msg="🔄 <b>${l} · 高峰降级，换到更好的 IP</b>" ;;
-    unchanged) msg="☑️ <b>${l} · 优选 IP 无变化</b>"; [[ -n "$DEGRADED" ]] && msg="🟠 <b>${l} · 高峰普遍变差，保持当前 IP</b>" ;;
-    healthy)   msg="🩺 <b>${l} · 巡检正常</b>" ;;
-    *)         msg="❌ <b>${l} · 更新失败</b>" ;;
+    updated)   title="🔄 ${l} · 优选 IP 已更新"; [[ -n "$DEGRADED" ]] && title="🔄 ${l} · 高峰降级，换到更好的 IP" ;;
+    unchanged) title="☑️ ${l} · 优选 IP 无变化"; [[ -n "$DEGRADED" ]] && title="🟠 ${l} · 高峰普遍变差，保持当前 IP" ;;
+    healthy)   title="🩺 ${l} · 巡检正常" ;;
+    *)         title="❌ ${l} · 更新失败" ;;
   esac
-  [[ -n "$PATH_DESC" ]] && msg+=$'\n'"🧭 <i>$(h "$PATH_DESC")</i>"
+  msg="<h3>${title}</h3><footer>${PATH_DESC:+$(h "$PATH_DESC") · }$(date '+%m-%d %H:%M')</footer>"
 
-  # 引用块：这一轮最重要的东西
-  # 当前解析的 IP 一定有一行延迟 / 丢包 / 下载 / 上传（本轮没测的标出是多久前测的）
+  # 结论：失败原因 / 换了哪个机房放引用块；没换时的原因放 💡 一行
   if [[ "$KIND" == failed ]]; then
     box="⚠️ <b>$(h "$REASON")</b>"
-    if [[ -n "$CUR_IP" ]]; then
-      box+=$'\n'"📍 当前解析保持不变（机房 <b>$(h "$CUR_COLO")</b>）"
-      box+=$'\n'"$(cur_line)"
-    fi
-  else
-    if [[ "$KIND" == updated ]]; then
-      if [[ -n "$OLD_IP" ]]; then box="🔀 机房 <b>$(h "$(colo_of "$OLD_IP")")</b>  ➜  <b>$(h "$(colo_of "$IP")")</b>"
-      else box="🆕 新建解析 · 机房 <b>$(h "$(colo_of "$IP")")</b>"; fi
-    else box="📍 机房 <b>$(h "$(colo_of "$IP")")</b>"; fi
-    if [[ -n "$CUR_IP" ]]; then
-      box+=$'\n'"$(cur_line)"
-      stat=""
+    [[ -n "$CUR_IP" ]] && box+="<br>当前解析保持不变"
+  elif [[ "$KIND" == updated ]]; then
+    if [[ -n "$OLD_IP" ]]; then box="🔀 机房 $(h "$(colo_of "$OLD_IP")") ➜ <b>$(h "$(colo_of "$IP")")</b>"
+    else box="🆕 新建解析 · 机房 <b>$(h "$(colo_of "$IP")")</b>"; fi
+    [[ -n "$WHY" ]] && box+="<br>$(h "$WHY")"
+  fi
+  [[ -n "$box" ]] && msg+="<blockquote>${box}</blockquote>"
+  [[ -n "$WHY" && "$KIND" != failed && "$KIND" != updated ]] && msg+="<p>💡 $(h "$WHY")</p>"
+  [[ -n "$RECOVERED" ]] && msg+="<p>✅ 已恢复：重新有 IP 达标（降级持续 ${RECOVERED} 分钟）</p>"
+
+  # 当前解析的 IP 一定有一行延迟 / 丢包 / 下载 / 上传（本轮没测的标出是多久前测的）
+  if [[ -n "$CUR_IP" ]]; then
+    msg+=$(cur_table)
+    if [[ "$KIND" != failed ]]; then
       [[ -n "$METRIC" && -n "$SPEED" && "$MODE" != check ]] && stat="排名用 $(h "$(sed 's/^ *//' <<<"$(speed_text)")")"
       [[ -n "$GROUP" ]] && stat+="${stat:+ · }$(h "$GROUP")"
       [[ -n "$SRC" ]] && stat+="${stat:+ · }$(h "$(src_name "$SRC")")"
-      [[ -n "$stat" ]] && box+=$'\n'"<i>${stat}</i>"
     fi
-  fi
-  msg+=$'\n'"<blockquote>${box}</blockquote>"
-  [[ -n "$WHY" && "$KIND" != failed ]] && msg+=$'\n'"💡 $(h "$WHY")"
-  [[ -n "$RECOVERED" ]] && msg+=$'\n'"✅ 已恢复：重新有 IP 达标（降级持续 ${RECOVERED} 分钟）"
-  [[ -n "$DEGRADED" && -z "$DEG_REPEAT" ]] && msg+=$'\n'"🔕 降级期间结果没变就不再发，切换或恢复时再通知"
-  if [[ -n "$COMPARE" && -n "$IP" && "$KIND" != healthy && "$KIND" != failed ]]; then
-    cmp=$(sed 's/（[^）]*）//g' <<<"$COMPARE")             # 去掉种子来源（域名）
-    msg+=$'\n'"🆚 $(h "$cmp")"
+    [[ -n "$stat" ]] && msg+="<footer>${stat}</footer>"
   fi
 
   if [[ "$KIND" != healthy && -s "$WORK/result.csv" && $(wc -l < "$WORK/result.csv") -ge 3 ]]; then
-    top=$(top_table)
-    local by="${METRIC:+按${METRIC}}"; [[ "$RANK_BY" == mixed ]] && by="按上下行短板 · MB/s"
-    [[ -n "$top" ]] && msg+=$'\n\n'"📊 <b>前 5 名</b>${by:+ <i>${by}</i>}"$'\n'"<pre>$(h "$top")</pre>"
+    top=$(top_table); msg+=$top
   fi
+  if [[ -n "$COMPARE" && -n "$IP" && "$KIND" != healthy && "$KIND" != failed ]]; then
+    cmp=$(sed 's/（[^）]*）//g' <<<"$COMPARE")             # 去掉种子来源（域名）
+    msg+="<p>🆚 $(h "$cmp")</p>"
+  fi
+  [[ -n "$DEGRADED" && -z "$DEG_REPEAT" ]] && msg+="<p>🔕 降级期间结果没变就不再发，切换或恢复时再通知</p>"
 
-  # 细节默认折叠，点开才看；cfst 参数里的测速地址去掉
+  # 筛选与参数默认折叠；cfst 参数里的测速地址去掉
   brief=$(sed -E 's/ -url [^ ]+//' <<<"$(config_brief)")
-  det="⚙️ 参数：$(h "$brief")"
-  [[ -n "$SCAN_NOTE" && "$KIND" != healthy ]] && det="🔎 延迟筛选：$(h "$SCAN_NOTE")"$'\n'"$det"
-  msg+=$'\n'"<blockquote expandable>${det}</blockquote>"
-  msg+=$'\n'"<i>🖥 $(h "$(cat /proc/sys/kernel/hostname)") · ⏱ ${t}s · $(date '+%m-%d %H:%M') · v${VERSION}</i>"
+  kv=$(brief_kv "${brief% · cfst *}")
+  msg+="<hr/><details><summary>🔎 <b>筛选与参数</b></summary>"
+  [[ -n "$SCAN_NOTE" && "$KIND" != healthy ]] && msg+="<p>延迟筛选：$(h "$SCAN_NOTE")</p>"
+  msg+="${kv}<footer>$(h "cfst${brief##* · cfst}")</footer></details>"
+  msg+="<footer>🖥 $(h "$(cat /proc/sys/kernel/hostname)") · 用时 ${t} s · v${VERSION}</footer>"
   msg=$(scrub "$msg")
 
-  resp=$(tg_send "$msg" -d parse_mode=HTML) || true
-  if jq -e '.ok' >/dev/null 2>&1 <<<"$resp"; then
-    echo "已发送 Telegram 简报"
-    return
-  fi
-  local why; why=$(jq -r '.description // empty' <<<"$resp" 2>/dev/null) || true
-  echo "警告: Telegram 发送失败: ${why:-${resp:0:200}}" >&2
-  # 格式出错（比如某段文字没转义干净）时，去掉标签再发一次纯文本，至少别丢了这条简报
-  if [[ "$why" == *"parse entities"* ]]; then
-    msg=$(sed -e 's/<[^>]*>//g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' <<<"$msg")
-    tg_send "$msg" >/dev/null 2>&1 && echo "已改用纯文本重发简报"
-  fi
+  resp=$(tg_rich "$msg") || true
+  if jq -e '.ok' >/dev/null 2>&1 <<<"$resp"; then echo "已发送 Telegram 简报"; return; fi
+  why=$(jq -r '.description // empty' <<<"$resp" 2>/dev/null) || true
+  echo "警告: Telegram rich 简报发送失败: ${why:-${resp:0:200}}，改发纯文本" >&2
+  # 退路：去掉标签按行发纯文本，至少别丢了这条简报
+  resp=$(tg_send "$(rich_plain "$msg")") || true
+  jq -e '.ok' >/dev/null 2>&1 <<<"$resp" && echo "已改用纯文本重发简报"
 }
 
 # ---------- Sonde 面板上报（和简报一样脱敏：IP 换成机房代码，种子不带域名）----------

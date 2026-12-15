@@ -34,13 +34,14 @@ EOF
   cat > "$T/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$T/argv.log"
-url=; hdr=; m=GET; data=; text=; head=; kb=; bin=; prev=; res=; up=
+url=; hdr=; m=GET; data=; text=; head=; kb=; bin=; prev=; res=; up=; rich=
 for a in "$@"; do
   [[ $prev == --resolve ]] && res=$a; [[ $prev == -T ]] && up=1
   [[ $prev == -X ]] && m=$a; [[ $prev == --data ]] && data=$a
   [[ $prev == -H && $a == Authorization:* ]] && hdr=$a      # 老写法（token 在命令行里）也认，token 检查另外做
   [[ $prev == --data-urlencode && $a == text=* ]] && text=${a#text=}
   [[ $prev == --data-urlencode && $a == reply_markup=* ]] && kb=${a#reply_markup=}
+  [[ $prev == --data-urlencode && $a == rich_message=* ]] && rich=${a#rich_message=}
   [[ $prev == --data-binary ]] && bin=$a
   [[ $a == -I ]] && head=1
   [[ -z $url && $a =~ ^https?:// ]] && url=$a
@@ -63,6 +64,10 @@ case "$url" in
   *dns.alidns.com*) n=$(sed -E 's/.*name=([^&]*).*/\1/' <<<"$url"); cat "$T/doh.$n" 2>/dev/null || echo '{"Status":3}' ;;
   *api.telegram.org/bot*/sendMessage)
     printf '%s\n' "$text" >> "$T/tg.log"; [[ -n $kb ]] && printf 'KB %s\n' "$kb" >> "$T/tg.log"
+    printf -- '-----\n' >> "$T/tg.log"; echo '{"ok":true}' ;;
+  *api.telegram.org/bot*/sendRichMessage)   # 记下 HTML，块级标签后换行，按行 grep 和以前一样
+    [[ -e "$T/rich_fail" ]] && { echo '{"ok":false,"description":"Bad Request: rich messages are not supported"}'; exit 0; }
+    jq -r .html <<<"$rich" | sed -E 's#</(h3|p|tr|footer|blockquote|caption|summary)>#&\n#g' >> "$T/tg.log"
     printf -- '-----\n' >> "$T/tg.log"; echo '{"ok":true}' ;;
   *api.telegram.org/bot*/getUpdates) cat "$T/updates.json" 2>/dev/null || echo '{"ok":true,"result":[]}' ;;
   *api.telegram.org/bot*/answerCallbackQuery) printf 'ANSWER %s\n-----\n' "$text" >> "$T/tg.log"; echo '{"ok":true}' ;;
@@ -113,6 +118,11 @@ check "DNS 改成最快的 104.20.0.9" '[[ $(dns) == 104.20.0.9 ]]'
 check "发了「已更新」简报" '(( $(tg_count 已更新) == 1 ))'
 check "简报里没有 IP 和域名" '! grep -qE "104\.|example\.com" "$T/tg.log"'
 check "token 没出现在任何 curl 命令行里" '! grep -qE "SECRET" "$T/argv.log"'
+check "简报是 rich message（标题、前 5 名表格、折叠的参数）" 'grep -q "<h3>" "$T/tg.log" && grep -q "<caption>📊 前 5 名" "$T/tg.log" && grep -q "<details>" "$T/tg.log"'
+
+echo "rich 简报发不出去时改发纯文本"
+fresh; touch "$T/rich_fail"; run full; rm -f "$T/rich_fail"
+check "退回纯文本，简报没丢" '(( $(tg_count 已更新) == 1 )) && ! grep -q "<h3>" "$T/tg.log"'
 
 echo "巡检健康时不发简报（TG_NOTIFY_CHECK=off）"
 run check
