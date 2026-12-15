@@ -839,9 +839,9 @@ def report(days):
         rows.append(row)
     table(head, rows)
     print()
-    print("  代理：失败% / p50 / p90 = 经本机代理的探测请求；H2断流 = sing-box 的 H2 流错误条数（日均）；"
+    print("  代理：失败%% / p50 / p90 = 经本机代理的探测请求；H2断流 = sing-box 的 H2 流错误条数（日均）；"
           "集体 = 同一秒 ≥%d 条 H2 流一起断（总次数）；熔断 / 剔除 = xmux；上行结束 = 上行被服务端结束（日均）；"
-          "X替换 = sing-box 到该实例当前 IP 的连接每小时消失几条（日均），X重传% = 这些连接的重传率" % MASS_MIN)
+          "X替换 = sing-box 到该实例当前 IP 的连接每小时消失几条（日均），X重传%% = 这些连接的重传率" % MASS_MIN)
     head = ["时", "探测数", "失败%", "p50", "p90", "H2断流", "其他错", "集体", "熔断", "剔除", "上行结束"]
     sinsts = sorted({s[1] for s in socks if s[2] or s[4]})
     for i in sinsts:
