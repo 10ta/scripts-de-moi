@@ -2,7 +2,7 @@
 # upsing —— 从 GitHub Release 安装 / 更新 sing-box 的官方 .deb 包
 #
 #   bash upsing.sh           安装 Release 列表里的第一个版本（可能是 alpha / beta 预发布版）；已是这个版本就什么都不做
-#   bash upsing.sh ut        同上，但装 10ta/sing-box-ut（带 XHTTP 拆分上下行的版本，仅 amd64 / arm64）
+#   bash upsing.sh ut        装 10ta/sing-box-ut 标为 latest 的版本（带 XHTTP 拆分上下行的版本，仅 amd64 / arm64）
 #   bash upsing.sh link      把本脚本装成快捷命令 upsing：以后直接 upsing / upsing ut
 #   FORCE=1 bash upsing.sh   版本相同也重新安装（可与 ut 一起用）
 #   GITHUB_TOKEN=… bash upsing.sh   用 token 请求 API（限额 60 → 5000 次/小时；token 不进命令行）
@@ -18,10 +18,11 @@ fail() { log "[错误] $*"; exit 1; }
 
 [[ $EUID -eq 0 ]] || { echo "[错误] 请用 root 运行"; exit 1; }
 
-# 官方版和 ut 版只差仓库；ut 的 tag、.deb、sing-box version 都带 -ut 后缀，下面的版本比较照常工作
+# ut 版每次发布都标为 latest，直接问它；不能取列表第一个：同一天的版本 GitHub 按文字排，ut.9 在 ut.14 前面。
+# 官方的 latest 是正式版，要装预发布版只能看列表
 case "${1:-}" in
-    "")   REPO="SagerNet/sing-box" ;;
-    ut)   REPO="10ta/sing-box-ut" ;;
+    "")   REPO="SagerNet/sing-box"; QUERY="?per_page=5" ;;
+    ut)   REPO="10ta/sing-box-ut"; QUERY="/latest" ;;
     link) install -m 755 "${BASH_SOURCE[0]:-}" /usr/local/bin/upsing 2>/dev/null \
               || { echo "[错误] 要先把脚本下载成文件再 link（不能是管道运行）"; exit 1; }
           echo "已安装快捷命令 upsing：官方版 upsing，ut 版 upsing ut（脚本有更新时重新 link 一次）"; exit 0 ;;
@@ -78,8 +79,8 @@ fetch() {
 log "===== $(date '+%Y-%m-%d %H:%M:%S') 开始执行 ====="
 log "架构: $(uname -m) -> ${ARCH}，来源: ${REPO}"
 
-log "[1/4] 请求 GitHub releases 列表..."
-if ! fetch "$WORK/releases.json" 30 "https://api.github.com/repos/${REPO}/releases?per_page=5"; then
+log "[1/4] 查询 GitHub 上的最新版本..."
+if ! fetch "$WORK/releases.json" 30 "https://api.github.com/repos/${REPO}/releases${QUERY}"; then
     [[ "$HTTP_CODE" =~ ^[45] ]] && { head -c 300 "$WORK/releases.json" 2>/dev/null | tee -a "$LOG"; echo; }
     fail "GitHub API 请求失败：${FETCH_ERR}"
 fi
@@ -96,11 +97,12 @@ if [[ "$CURRENT" == "$VERSION" && "$FORCE" != 1 ]]; then
     exit 0
 fi
 
-DEB_NAME="sing-box_${VERSION}_${ARCH}.deb"
-DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${DEB_NAME}"
+# 文件名以发布里的为准：官方带版本号，ut 版不带
+DOWNLOAD_URL=$(grep -oE "https://github.com/${REPO}/releases/download/${TAG}/sing-box_([^/\"]*_)?${ARCH}\.deb" "$WORK/releases.json" | head -n1)
+[[ -n "$DOWNLOAD_URL" ]] || fail "${VERSION} 没有 ${ARCH} 的 .deb 包"
+DEB_NAME="${DOWNLOAD_URL##*/}"
 log "[3/4] 下载 ${DEB_NAME}"
 if ! fetch "$WORK/${DEB_NAME}" 300 "${DOWNLOAD_URL}"; then
-    [[ "$HTTP_CODE" == 404 ]] && FETCH_ERR+="，这个版本没有 ${ARCH} 的 .deb 包"
     fail "下载失败：${FETCH_ERR}"
 fi
 log "下载完成，$(wc -c < "$WORK/${DEB_NAME}") 字节"
