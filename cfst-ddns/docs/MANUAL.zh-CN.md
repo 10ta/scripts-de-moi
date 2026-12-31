@@ -554,7 +554,7 @@ systemctl start cfst-ddns@pool              # 立即复测榜单
 systemctl start cfst-ddns@full              # 立即全量扫描
 journalctl -ft cfst-ddns-bot --output cat   # Telegram 命令的日志
 cat /var/lib/cfst-ddns/cf-up/state          # 上次全量/巡检时间（Unix 时间戳）、当前 IP 的基准
-bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box   # 晚高峰断线排查（只读）：各机房丢包、cfst 事件、sing-box 错误
+bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5   # 晚高峰排查（只读）：各机房丢包、cfst 事件
 python3 /opt/cfst-ddns/netwatch.py report 5   # 常态观测的汇总（每分钟采集，见上一节）
 ```
 

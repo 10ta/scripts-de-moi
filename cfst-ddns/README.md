@@ -132,10 +132,10 @@ Prints, per target and per peak/off-peak, the average best result from the offic
 ### Investigate peak-hour disconnects
 
 ```bash
-bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5 sing-box
+bash /opt/scripts-de-moi/cfst-ddns/tools/peak-report.sh 5
 ```
 
-Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv`, cfst-ddns events per day (healthy, worse, degraded, switched, failed), and sing-box errors: mass drops (≥5 HTTP/2 streams failing in the same second, i.e. the shared xhttp/xmux connection died, with how long those streams had lived and whether the upload leg was ended by the server in the same second), xmux breaker trips and evictions, errors by outbound × type and by 10-minute bucket. Peak hours follow `TIMEZONE` from `/etc/cfst-ddns.env`, not the system time zone. The second argument may also be a sing-box log file (`.gz` works).
+Read-only. For the last 5 days of peak hours it prints per-colo latency / loss / speed from `track.csv` and cfst-ddns events per day (healthy, worse, degraded, switched, failed). Peak hours follow `TIMEZONE` from `/etc/cfst-ddns.env`, not the system time zone. sing-box errors (mass drops, xmux breaker trips, errors by outbound) are in `netwatch.py report`, below.
 
 ### Continuous observation (netwatch)
 
