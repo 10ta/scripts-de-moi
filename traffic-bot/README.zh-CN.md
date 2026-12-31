@@ -108,7 +108,6 @@ bot 不需要任何配置，也不需要阿里云 AK：在同一台机器上装 
 | `ALERT_THRESHOLDS` | ❌ | `80,95` | 告警档位（%） |
 | `ALERT_CHECK_MINUTES` | ❌ | `10` | 多久检查一次阈值 |
 | `REPORT_TZ` | ❌ | `America/New_York` | 显示时间用的时区 |
-| `REPORT_STYLE` | ❌ | `rich` | `rich`：按占比排序的额度总表 + 每个来源一个折叠块（Telegram rich message）；`classic`：旧版长 HTML 消息。rich 被拒时自动改发 `classic`。告警推送始终是 `classic` |
 | `PROVIDER_TIMEOUT_SEC` | ❌ | `90` | 单个来源最多查多久（秒） |
 | `SLOW_CACHE_MIN` | ❌ | `60` | Cloudflare 账期用量和 Oracle 实例清单的缓存时间（分钟） |
 | `BWH_API_KEY` / `BWH_VEID` | ❌ | — | 搬瓦工 KiwiVM API |
@@ -128,7 +127,6 @@ bot 不需要任何配置，也不需要阿里云 AK：在同一台机器上装 
 | `OCI_TENANCY` / `OCI_USER` / `OCI_FINGERPRINT` | ❌ | — | 三项都填才显示 Oracle |
 | `OCI_REGION` / `OCI_KEY_FILE` | ❌ | `ap-seoul-1` / `/etc/traffic-bot/oci_api_key.pem` | Oracle 区域和私钥 |
 | `OCI_EGRESS_LIMIT_TB` | ❌ | `10` | 每月免费出站流量 |
-| `OCI_IDLE_CHECK` / `OCI_IDLE_LINE` / `OCI_IDLE_WARN` | ❌ | `0` / `20` / `25` | 闲置回收检测 |
 | `CDT_STATE_PATH` / `CDT_STALE_MIN` | ❌ | `/var/lib/cdt-guard/state.json` / `15` | cdt-guard 状态文件和过期提醒 |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | 上报 Sonde 面板 |
 

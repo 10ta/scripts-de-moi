@@ -99,8 +99,6 @@ OCI_USER="$OCI_USER"
 OCI_FINGERPRINT="$OCI_FINGERPRINT"
 OCI_REGION="$OCI_REGION"
 OCI_KEY_FILE="$OCI_KEY_DEST"
-# 闲置回收检测（CPU/网络是否低于回收线）。默认关闭，设为 1 才会显示并告警
-OCI_IDLE_CHECK="0"
 
 # 定时播报间隔（小时，0=关闭）
 REPORT_INTERVAL_HOURS="24"
@@ -108,8 +106,6 @@ REPORT_INTERVAL_HOURS="24"
 ALERT_THRESHOLDS="80,95"
 # 多久检查一次是否越线（分钟）
 ALERT_CHECK_MINUTES="10"
-# 播报样式：rich = 额度总表 + 每个来源一个折叠块（Telegram rich message）；classic = 旧版长消息。rich 发不出去时自动改发 classic
-REPORT_STYLE="rich"
 
 # 以下为可选项，取消注释即可覆盖默认值
 #REPORT_TZ="America/Los_Angeles"
@@ -194,63 +190,16 @@ ask_oracle() {
   echo "私钥已复制到 $OCI_KEY_DEST（root:$APP_USER 640）。确认无误后可删除原文件：shred -u $key"
 }
 
-ensure_line() {  # 老的 env 文件里缺这个 key 时才追加
-  local key=$1 value=$2
-  grep -q "^${key}=" "$ENV_FILE" || printf '%s="%s"\n' "$key" "$value" >> "$ENV_FILE"
-}
-
 READY=1
 CLOUDFLARE_API_TOKEN="" CLOUDFLARE_ACCOUNT_ID=""
 OCI_TENANCY="" OCI_USER="" OCI_FINGERPRINT="" OCI_REGION=""
 if [[ -f "$ENV_FILE" ]]; then
   echo "检测到已有 $ENV_FILE，保留已有配置（要修改请 sudo nano 它）"
-  if ! grep -q '^CLOUDFLARE_API_TOKEN=' "$ENV_FILE" && [[ -t 0 ]]; then
-    read -r -p "env 里还没有 Cloudflare 配置，现在添加吗？[y/N] " yn || true
-    if [[ ${yn:-} =~ ^[Yy]$ ]]; then
-      ask_cloudflare
-      if [[ -n $CLOUDFLARE_API_TOKEN ]]; then
-        {
-          echo
-          echo "# Cloudflare（由 install.sh 追加）"
-          printf 'CLOUDFLARE_API_TOKEN="%s"\n' "$CLOUDFLARE_API_TOKEN"
-          printf 'CLOUDFLARE_ACCOUNT_ID="%s"\n' "$CLOUDFLARE_ACCOUNT_ID"
-        } >> "$ENV_FILE"
-        echo "已追加 Cloudflare 配置"
-      fi
-    fi
-  fi
-  if ! grep -q '^OCI_TENANCY=' "$ENV_FILE" && [[ -t 0 ]]; then
-    read -r -p "env 里还没有 Oracle Cloud 配置，现在添加吗？[y/N] " yn || true
-    if [[ ${yn:-} =~ ^[Yy]$ ]]; then
-      ask_oracle
-      if [[ -n $OCI_TENANCY ]]; then
-        {
-          echo
-          echo "# Oracle Cloud（由 install.sh 追加）"
-          printf 'OCI_TENANCY="%s"\n' "$OCI_TENANCY"
-          printf 'OCI_USER="%s"\n' "$OCI_USER"
-          printf 'OCI_FINGERPRINT="%s"\n' "$OCI_FINGERPRINT"
-          printf 'OCI_REGION="%s"\n' "$OCI_REGION"
-          printf 'OCI_KEY_FILE="%s"\n' "$OCI_KEY_DEST"
-        } >> "$ENV_FILE"
-        echo "已追加 Oracle Cloud 配置"
-      fi
-    fi
-  fi
   # 已配置 Oracle 但私钥不在（例如换了机器）时提醒
   if grep -q '^OCI_TENANCY="ocid' "$ENV_FILE" && [[ ! -f $OCI_KEY_DEST ]]; then
     echo "⚠️ 已配置 Oracle，但找不到私钥 $OCI_KEY_DEST。把 .pem 传上来后执行："
     echo "   sudo install -d -m 750 -o root -g $APP_USER $KEY_DIR && sudo install -m 640 -o root -g $APP_USER 你的.pem $OCI_KEY_DEST"
   fi
-  # 补齐新版本引入的设置项（已有的不动）
-  ensure_line REPORT_INTERVAL_HOURS "2"
-  ensure_line ALERT_THRESHOLDS "80,95"
-  ensure_line ALERT_CHECK_MINUTES "10"
-  ensure_line REPORT_STYLE "rich"
-  ensure_line CLOUDFLARE_BILLING_DAY "8"
-  ensure_line OCI_IDLE_CHECK "0"
-  ensure_line AWS_BILL "1"
-  ensure_line AWS_BILL_LIMIT_USD "1"
 else
   BOT_TOKEN="" ALLOWED_CHAT_IDS="" AWS_ACCESS_KEY="" AWS_SECRET_KEY="" BWH_API_KEY="" BWH_VEID=""
   if [[ -t 0 ]]; then
@@ -315,34 +264,7 @@ systemctl daemon-reload
 systemctl enable "$APP_NAME" >/dev/null 2>&1
 echo "systemd 服务已安装并设为开机自启"
 
-# ---------------------------------------------------------------- 5. 处理手动启动的 bot 进程
-# 同一个 token 同时只能有一个实例在轮询，否则 Telegram 会报 409 Conflict
-OLD_PIDS=""
-for p in $(pgrep -f 'python[0-9.]* .*bot\.py' || true); do
-  cmd="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
-  # 跳过 systemd 管理的新进程（走 venv 的那个）
-  [[ -n $cmd && $cmd != "${APP_DIR}/venv/"* ]] && OLD_PIDS+="$p "
-done
-if [[ -n $OLD_PIDS ]]; then
-  echo
-  echo "发现不归 systemd 管的 bot.py 进程（手动或 nohup 启动的）："
-  for p in $OLD_PIDS; do echo "  PID $p: $(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-100)"; done
-  if [[ -t 0 ]]; then
-    read -r -p "是否终止这些进程？[y/N] " yn || true
-    if [[ ${yn:-} =~ ^[Yy]$ ]]; then
-      # shellcheck disable=SC2086
-      kill $OLD_PIDS && sleep 2 && echo "已终止"
-    else
-      echo "未终止。请手动 kill 后再 systemctl restart $APP_NAME，否则会出现 409 Conflict"
-      READY=0
-    fi
-  else
-    echo "请手动 kill 这些进程后再 systemctl restart $APP_NAME"
-    READY=0
-  fi
-fi
-
-# ---------------------------------------------------------------- 6. 启动
+# ---------------------------------------------------------------- 5. 启动
 if [[ $READY == 1 ]]; then
   systemctl restart "$APP_NAME"
   sleep 3

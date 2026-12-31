@@ -108,7 +108,6 @@ All settings live in `/etc/traffic-bot.env` as `KEY="value"`. Restart after edit
 | `ALERT_THRESHOLDS` | ❌ | `80,95` | Alert steps (%) |
 | `ALERT_CHECK_MINUTES` | ❌ | `10` | How often thresholds are checked |
 | `REPORT_TZ` | ❌ | `America/New_York` | Time zone used for display |
-| `REPORT_STYLE` | ❌ | `rich` | `rich`: one quota table sorted by usage plus a collapsible block per provider (Telegram rich message); `classic`: the old long HTML message. Falls back to `classic` when the rich message is rejected. Alerts are always `classic` |
 | `PROVIDER_TIMEOUT_SEC` | ❌ | `90` | Per-provider query limit (s) |
 | `SLOW_CACHE_MIN` | ❌ | `60` | Cache for Cloudflare billing-period usage and the Oracle instance list (min) |
 | `BWH_API_KEY` / `BWH_VEID` | ❌ | — | BandwagonHost KiwiVM API |
@@ -128,7 +127,6 @@ All settings live in `/etc/traffic-bot.env` as `KEY="value"`. Restart after edit
 | `OCI_TENANCY` / `OCI_USER` / `OCI_FINGERPRINT` | ❌ | — | All three needed to show Oracle |
 | `OCI_REGION` / `OCI_KEY_FILE` | ❌ | `ap-seoul-1` / `/etc/traffic-bot/oci_api_key.pem` | Oracle region and private key |
 | `OCI_EGRESS_LIMIT_TB` | ❌ | `10` | Monthly free egress |
-| `OCI_IDLE_CHECK` / `OCI_IDLE_LINE` / `OCI_IDLE_WARN` | ❌ | `0` / `20` / `25` | Idle-reclaim check |
 | `CDT_STATE_PATH` / `CDT_STALE_MIN` | ❌ | `/var/lib/cdt-guard/state.json` / `15` | cdt-guard state file and staleness alert |
 | `SONDE_URL` / `SONDE_TOKEN` | ❌ | — | Sonde panel reporting |
 

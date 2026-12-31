@@ -17,12 +17,12 @@ spec.loader.exec_module(bot)
 
 
 def section(name):
-    return lambda: bot.Section(f"<b>{name}</b>", [bot.Metric(f"k:{name}", name, 10, "p", "1 / 10")])
+    return lambda: bot.Section([bot.Metric(f"k:{name}", name, 10, "p", "1 / 10")])
 
 
 def slow():
     time.sleep(1.5)
-    return bot.Section("slow")
+    return bot.Section()
 
 
 class CollectTest(unittest.TestCase):
@@ -41,8 +41,8 @@ class CollectTest(unittest.TestCase):
         with mock.patch.object(bot, "PROVIDERS", providers), mock.patch.object(bot, "PROVIDER_TIMEOUT_SEC", 0.3):
             secs, took = asyncio.run(timed())
         self.assertLess(took, 1.0)
-        self.assertEqual(secs[0].text, "<b>A</b>")
-        self.assertIn("查询超时", secs[1].text)
+        self.assertEqual(secs[0].metrics[0].label, "A")
+        self.assertIn("查询超时", secs[1].error)
         self.assertEqual(secs[1].name, "Slow")
 
 
@@ -111,7 +111,8 @@ class AliyunCdtTest(unittest.TestCase):
         with open(self.state, "w") as f:
             self.json.dump(st, f)
         with mock.patch.object(bot, "CDT_STATE_PATH", self.state):
-            text = bot.get_aliyun_data().text
+            sec = bot.get_aliyun_data()
+        text = "\n".join(sec.notes) + sec.rich[0].top[0]
         self.assertIn("Komari", text)
         self.assertIn("滞后", text)
         self.assertIn("约 4.2 小时", text)
@@ -132,7 +133,7 @@ class AliyunCdtTest(unittest.TestCase):
 
 class SondeTest(unittest.TestCase):
     def test_payload_is_scrubbed_and_has_no_html(self):
-        sec = bot.Section("<b>X</b> 1.2.3.4", [bot.Metric("k", "K", 50, "p", "5 / 10", limit=10, unit="GB")],
+        sec = bot.Section([bot.Metric("k", "K", 50, "p", "5 / 10", limit=10, unit="GB")],
                           name="X", group="G", notes=["host a.example.com"])
         with mock.patch.object(bot, "SONDE_URL", "https://sonde.test"), mock.patch.object(bot, "SONDE_TOKEN", "t"), \
                 mock.patch.object(bot.requests, "post") as post:
@@ -148,9 +149,9 @@ class RichReportTest(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         reset = datetime.now(timezone.utc) + timedelta(days=3)
         m = bot.Metric("bwh", "BWH 流量", pct, "p", "x", table=f"{pct * 20:.0f}GB / 2000GB", short="BWH 流量", reset=reset)
-        ok = bot.Section("x", [m], name="BWH", rich=[bot.Rich("🖥", "BWH", "剩 1GB", kv=[("已用", "1GB")])])
-        bad = bot.Section("<b>Oracle</b>\n❌ 查询失败：连不上 10.1.2.3 / api.example.com", name="Oracle Cloud")
-        empty = bot.Section("x", empty=True, name="Lightsail")
+        ok = bot.Section([m], name="BWH", rich=[bot.Rich("🖥", "BWH", "剩 1GB", kv=[("已用", "1GB")])])
+        bad = bot.Section(error="❌ 查询失败：连不上 10.1.2.3 / api.example.com", name="Oracle Cloud")
+        empty = bot.Section(empty=True, name="Lightsail")
         return [ok, bad, empty]
 
     def test_hot_metric_is_marked_and_opened(self):
@@ -175,8 +176,7 @@ class RichReportTest(unittest.TestCase):
 
     def test_rich_is_scrubbed(self):
         b = self.fake_bot()
-        with mock.patch.object(bot, "REPORT_STYLE", "rich"):
-            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "classic"))
+        asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告"))
         endpoint, = b.do_api_request.call_args.args
         doc = b.do_api_request.call_args.kwargs["api_kwargs"]["rich_message"]["html"]
         self.assertEqual(endpoint, "sendRichMessage")
@@ -185,18 +185,34 @@ class RichReportTest(unittest.TestCase):
         self.assertRegex(doc, r"\d\d-\d\d \d\d:\d\d")  # 时间只到分钟，不会被 IPv6 规则误伤
         b.send_message.assert_not_called()
 
-    def test_falls_back_to_classic(self):
-        b = self.fake_bot(fail=True)
-        with mock.patch.object(bot, "REPORT_STYLE", "rich"):
-            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "<b>classic</b>"))
-        self.assertEqual(b.send_message.call_args.kwargs["text"], "<b>classic</b>")
-
-    def test_classic_style_skips_rich(self):
-        b = self.fake_bot()
-        with mock.patch.object(bot, "REPORT_STYLE", "classic"):
-            asyncio.run(bot.send_report(b, 1, self.sections(10), "📊 用量报告", "<b>classic</b>"))
-        b.do_api_request.assert_not_called()
+    def test_falls_back_to_plain_text(self):
+        b, msg = self.fake_bot(fail=True), mock.MagicMock()
+        msg.edit_text = mock.AsyncMock()
+        asyncio.run(bot.send_report(b, 1, self.sections(96), "📊 用量报告"))
+        text = b.send_message.call_args.kwargs["text"]
+        self.assertNotRegex(text, r"<[a-z/]")
+        self.assertIn("1920 GB / 2000 GB  96.0%", text)
+        self.assertNotIn("10.1.2.3", text)
+        asyncio.run(bot.send_report(b, 1, self.sections(96), "📊 用量报告", placeholder=msg))  # 原地改占位消息
+        msg.edit_text.assert_called_once_with(text)
         b.send_message.assert_called_once()
+
+    def test_chunks_keep_all_lines_under_limit(self):
+        lines = [f"line {i}" for i in range(2000)]
+        chunks = bot.chunk_text("\n".join(lines))
+        self.assertTrue(all(len(c) <= 4096 for c in chunks))
+        self.assertEqual("".join(chunks).split(), "\n".join(lines).split())
+
+
+class ScrubTest(unittest.TestCase):
+    def test_ipv6_forms_are_hidden_but_times_are_kept(self):
+        for ip in ("2001:db8::1", "fe80::1", "::1", "2001:db8::", "2001:db8:1:2::5", "2001:db8:1:2:3:4:5:6",
+                   "2606:4700::/32", "1.2.3.4", "10.0.0.0/8"):
+            self.assertEqual(bot.scrub(f"连不上 {ip}。"), "连不上 ***。", ip)
+            self.assertEqual(bot.scrub(f"[{ip}]:443"), "[***]:443", ip)
+        self.assertNotIn("1.2.3", bot.scrub("::ffff:1.2.3.4"))
+        for keep in ("Oct.27 22:59:59", "12-14 08:07", "std::string", "a: b"):
+            self.assertEqual(bot.scrub(keep), keep)
 
 
 if __name__ == "__main__":

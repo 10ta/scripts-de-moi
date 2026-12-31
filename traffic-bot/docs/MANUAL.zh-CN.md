@@ -19,7 +19,7 @@
 | 🪣 Cloudflare R2 | 存储 / 10GB，Class A / 100 万，Class B / 1000 万 | 自然月 |
 | 🗄 Cloudflare D1 | 今日读取行 / 500 万，写入行 / 10 万，存储 / 5GB，每个库的大小 / 500MB | 每天 00:00 UTC |
 | 📈 Cloudflare CDN | 每个域名本月的请求数和流量（免费计划无上限，仅供参考） | 自然月 |
-| 🔴 Oracle Cloud | 出站流量 / 10TB；可选：闲置回收检测 | UTC 自然月 |
+| 🔴 Oracle Cloud | 出站流量 / 10TB | UTC 自然月 |
 | 🟧 阿里云 CDT | 流量 / 免费额度、熔断状态、本月费用（数据来自 [cdt-guard](../../CDT-Management/)） | 北京时间自然月 |
 
 > **Vercel 不支持。** Vercel 没有为任何套餐提供公开的用量接口；`/v1/billing/charges` 和 `vercel usage` 只返回账单金额，Hobby 账号没有费用，所以查不到数据。
@@ -260,18 +260,6 @@ Zone ID 在控制台点进某个域名，**Overview** 页右下角 **API** 区�
 
 实例所在的区域。免费资源只能建在 home region，所以通常就是上面配置预览里的那个，例如首尔是 `ap-seoul-1`。
 
-**`OCI_IDLE_CHECK`**（可选，默认 `0` 关闭）
-
-设为 `1` 后，bot 会检查每台实例近 7 天的 CPU p95 和网络。如果接近 Oracle 的闲置回收线（20%），就提醒你，避免免费账号的实例被回收。
-
-CPU 数据来自实例上 Oracle Cloud Agent 的 **Compute Instance Monitoring** 插件，在实例详情页 **Management → Oracle Cloud Agent** 里可以看到它的状态：
-
-- 状态为 **Running** 才有 CPU 数据。
-- 状态为 **Invalid / Stale**：在实例上重启 agent。Ubuntu 用 `sudo snap restart oracle-cloud-agent`，Oracle Linux 用 `sudo systemctl restart oracle-cloud-agent`。
-- 自己 DD 重装过系统（例如换成 Debian）的实例通常没有 agent，这台实例的 CPU 一栏会显示“无数据”。
-
-出站流量来自虚拟网卡，不依赖这个插件。
-
 ---
 
 ### ⑥ 阿里云 CDT
@@ -301,7 +289,6 @@ sudo bash install.sh
    - 不用的平台直接回车跳过。
    - Oracle 会问私钥 `.pem` 在服务器上的路径，然后复制到 `/etc/traffic-bot/oci_api_key.pem`（root:trafficbot 640）。确认 bot 能查到 Oracle 数据后，删掉原文件：`shred -u /root/oci.pem`。
 4. 安装 systemd 服务 `traffic-bot`，设为开机自启并启动。
-5. 发现不归 systemd 管的 `bot.py` 进程（手动或 nohup 启动的）时，询问是否终止（同一个 Token 只能有一个进程在轮询）。
 
 装好后在 Telegram 里给 bot 发 `/check`。
 
@@ -327,15 +314,15 @@ sudo bash install.sh
 - 周期（天 / 月）切换后，告警记录自动清零。
 - 告警记录保存在 `/var/lib/traffic-bot/alerts.json`，重启 bot 不会重复告警。
 
-**播报的样子**（`REPORT_STYLE=rich`，默认）
+**播报的样子**
 
-- 标题下是灰色的时间，然后一行结论：「✅ 全部正常 · 最高 X%」，或者一个引用块，列出越线的项、闲置 / 状态过期提醒和查询失败的来源。
+- 标题下是灰色的时间，然后一行结论：「✅ 全部正常 · 最高 X%」，或者一个引用块，列出越线的项、状态过期提醒和查询失败的来源。
 - 额度总表：所有有额度的项按占比从高到低排，列出「已用 / 总量 · 占比 · 距重置」。越线的行名加粗、占比高亮。
 - 总表下面是本月账单（AWS、阿里云）和 CDT 守护状态。
 - 分隔线下面每个来源一个折叠块，摘要行带关键数字；点开是键值表、明细表（各 Worker、各数据库、各实例）和灰色说明。有问题的来源默认展开、排在前面。
 - 页脚：没有资源的来源（如 Lightsail、R2）、播报间隔和告警线。
 - `/cf`、`/cdt` 这类单项查询用同一版式，只含那一个来源。
-- 发送失败（例如 Telegram 不接受 rich message）时自动改发旧版长消息；日志里会有 `rich 消息发送失败，改用 classic`。
+- 发送失败（例如 Telegram 不接受 rich message）时自动改发同样内容的纯文本；日志里会有 `rich 消息发送失败`。
 
 ---
 
@@ -343,7 +330,7 @@ sudo bash install.sh
 
 全部写在 `/etc/traffic-bot.env`，格式为 `KEY="value"`（不要写 `export`）。**改完必须重启**：`sudo systemctl restart traffic-bot`。
 
-> 改的是 `/etc/traffic-bot.env`，**不是** `install.sh` 里的模板。这个文件已存在时，重新运行 install.sh 不会覆盖它，只会在末尾补上新版本新增的配置项。
+> 改的是 `/etc/traffic-bot.env`，**不是** `install.sh` 里的模板。这个文件已存在时，重新运行 install.sh 不会改它；新版本新增的配置项都有默认值，要改时自己加一行。
 
 **通用**
 
@@ -355,7 +342,6 @@ sudo bash install.sh
 | `ALERT_THRESHOLDS` | `80,95` | 告警档位（%） |
 | `ALERT_CHECK_MINUTES` | `10` | 告警检查频率（分钟） |
 | `REPORT_TZ` | `America/New_York` | 播报里显示时间用的时区 |
-| `REPORT_STYLE` | `rich` | 播报样式，见下面「播报的样子」；`classic` 是旧版长消息 |
 
 **各平台**
 
@@ -383,8 +369,6 @@ sudo bash install.sh
 | `OCI_REGION` | `ap-seoul-1` | Oracle 区域 |
 | `OCI_KEY_FILE` | `/etc/traffic-bot/oci_api_key.pem` | 私钥路径 |
 | `OCI_EGRESS_LIMIT_TB` | `10` | 每月免费出站流量（TB） |
-| `OCI_IDLE_CHECK` | `0` | 闲置回收检测，`1` 开启 |
-| `OCI_IDLE_LINE` / `OCI_IDLE_WARN` | `20` / `25` | 回收线 / 提醒线（CPU p95 %） |
 | `CDT_STATE_PATH` | `/var/lib/cdt-guard/state.json` | cdt-guard 状态文件 |
 | `CDT_STALE_MIN` | `15` | 状态文件超过多少分钟没更新就提醒 |
 | `PROVIDER_TIMEOUT_SEC` | `90` | 单个来源最多查多久（秒）；超时的本轮显示「查询超时」，不拖住其他来源 |
@@ -414,7 +398,7 @@ cd scripts-de-moi
 sudo ./traffic-bot/update.sh      # 或根目录的 sudo ./update.sh，一起更新本机装了的所有工具
 ```
 
-`update.sh` 会拉取代码、重新运行 `install.sh`（补依赖、补缺少的配置项，已有配置不动）、重启服务并确认重启成功。
+`update.sh` 会拉取代码、重新运行 `install.sh`（补依赖，已有配置不动）、重启服务并确认重启成功。
 
 ```bash
 journalctl -u traffic-bot -f                    # 实时日志
@@ -439,7 +423,7 @@ sudo nano /etc/traffic-bot.env                  # 改配置（改完 restart）
 
 **改了播报间隔没有生效**
 
-页脚的「每 N 小时播报 · 告警线 …」（classic 样式是底部那行“⏱ 播报间隔 …”）显示的是 bot 实际读到的值。检查 `sudo grep -n REPORT_INTERVAL /etc/traffic-bot.env`：
+页脚的「每 N 小时播报 · 告警线 …」显示的是 bot 实际读到的值。检查 `sudo grep -n REPORT_INTERVAL /etc/traffic-bot.env`：
 
 - 改错文件：改的是 install.sh 里的模板，而不是 `/etc/traffic-bot.env`。
 - 有重复行：同一个变量出现两次，以最后一行为准。
