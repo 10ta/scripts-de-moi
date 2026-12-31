@@ -151,9 +151,10 @@ sync_repo
 
 step "部署（install.sh）"
 bash -n warp-keeper.sh || die "warp-keeper.sh 有语法错误，没有部署"
-bash install.sh </dev/null >/tmp/warp-keeper-install.log 2>&1 || { cat /tmp/warp-keeper-install.log; die "install.sh 失败"; }
-grep -E "已重启|注意|已更新" /tmp/warp-keeper-install.log | sed 's/^/  /' || true
-rm -f /tmp/warp-keeper-install.log
+LOG=$(mktemp)   # 不用固定的 /tmp 文件名：root 写可预测的路径可能被软链接劫持
+bash install.sh </dev/null >"$LOG" 2>&1 || { cat "$LOG"; rm -f "$LOG"; die "install.sh 失败"; }
+grep -E "已重启|注意|已更新" "$LOG" | sed 's/^/  /' || true
+rm -f "$LOG"
 same_file warp-keeper.sh "$APP/warp-keeper.sh"
 
 step "同步 sing-box 片段（warp-keeper sync）"

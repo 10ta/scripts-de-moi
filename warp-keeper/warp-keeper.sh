@@ -20,7 +20,7 @@
 #   · 一条规则：这个入站的流量全部走上面的 endpoint
 # sing-box 按文件名合并目录里的所有 .json，主配置一行不用改。
 # 配置在 /etc/warp-keeper.env，状态在 /var/lib/warp-keeper/。
-VERSION="1.4.0"
+VERSION="1.4.1"
 
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -uo pipefail
@@ -245,13 +245,12 @@ sb_restart() { systemctl restart "$SB_SERVICE" || return 1; sleep 2; wait_port; 
 
 # ---------- Cloudflare WARP API ----------
 API_CODE="" API_BODY=""
-api() {   # api METHOD PATH [JSON] [TOKEN]；成功（2xx）返回 0
+api() {   # api METHOD PATH [JSON] [TOKEN]；成功（2xx）返回 0；token 经标准输入交给 curl，不出现在命令行里
   local m=$1 p=$2 body=${3:-} tok=${4:-} out
   local args=(-sS -m 20 -X "$m" -H "User-Agent: $WARP_UA" -H "CF-Client-Version: $WARP_CLIENT_VER"
               -H 'Content-Type: application/json; charset=UTF-8' -w $'\n%{http_code}')
-  [[ -n "$tok" ]] && args+=(-H "Authorization: Bearer $tok")
   [[ -n "$body" ]] && args+=(--data "$body")
-  out=$(curl "${args[@]}" "$WARP_API$p" 2>&1) || true
+  out=$(printf '%s' "${tok:+header = \"Authorization: Bearer $tok\"}" | curl -K - "${args[@]}" "$WARP_API$p" 2>&1) || true
   API_CODE=${out##*$'\n'}; API_BODY=${out%$'\n'*}
   [[ "$API_CODE" =~ ^2[0-9][0-9]$ ]]
 }
@@ -452,9 +451,7 @@ acct_label() { is_plus && echo "WARP+" || echo "WARP"; }
 acct_days() { local c; c=$(acc created); [[ -n "$c" ]] && echo $(( (NOW - c) / 86400 )) || echo 0; }
 pct() { awk -v a="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%.1f%%", a * 100 / b; else printf "–" }'; }
 stack_line() {   # IPv4 一行：状态 · 出口机房 · 延迟 · 出口 IP
-  # 第二个参数是 tg 时 IP 先写成占位符：Telegram 消息发出去前要过 scrub（会抹掉所有 IP），抹完再换回来
   local s=$1 w=${P_WARP[$1]:-} ip=${P_IP[$1]:-}
-  [[ -n "$ip" && "${2:-}" == tg ]] && ip="⟦IP$s⟧"
   case "$w" in
     plus) printf 'IPv%s ✅ WARP+ · 出口 %s（%s）· %s ms%s' "$s" "${P_COLO[$s]:-?}" "${P_LOC[$s]:-?}" "${P_RTT[$s]:-?}" "${ip:+ · $ip}" ;;
     on)   printf 'IPv%s ✅ WARP · 出口 %s（%s）· %s ms%s' "$s" "${P_COLO[$s]:-?}" "${P_LOC[$s]:-?}" "${P_RTT[$s]:-?}" "${ip:+ · $ip}" ;;
@@ -601,8 +598,9 @@ sonde_report() {
              fail_since: $fail_since, last_ok: $last_ok, last_fail: $last_fail, up24: $up24, up7: $up7,
              plus_mode: $plus_mode, version: $ver, stack: $stack}}') \
     || { warn "Sonde 上报数据生成失败"; return 0; }
-  if curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "${SONDE_URL%/}/ingest" \
-       -H "Authorization: Bearer $SONDE_TOKEN" -H 'Content-Type: application/json' --data-binary "$body" 2>/dev/null | grep -q '^200$'; then
+  if printf 'header = "Authorization: Bearer %s"\n' "$SONDE_TOKEN" \
+     | curl -sS -m 10 -K - -o /dev/null -w '%{http_code}' -X POST "${SONDE_URL%/}/ingest" \
+         -H 'Content-Type: application/json' --data-binary "$body" 2>/dev/null | grep -q '^200$'; then
     log "已上报 Sonde"
   else
     warn "Sonde 上报失败"; return 1
