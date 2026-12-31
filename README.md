@@ -92,7 +92,6 @@ Lists installed tools, lets you pick, asks for `yes`, then removes programs, ser
 ├── brutal-cn.sh      # TCP Brutal rule sync (config at the top of the file)
 ├── debian-init.sh    # Debian 13 setup modules
 ├── upsing.sh         # sing-box .deb installer
-├── debian-note.md    # Server notes (Chinese) behind debian-init
 ├── update.sh         # Update every installed tool
 └── uninstall.sh      # Pick and uninstall tools
 ```
@@ -129,7 +128,7 @@ Facts the code depends on but cannot show. Update this table when one is confirm
 | Cloudflare API limits | GraphQL 300 / 5 min, REST 1200 / 5 min | From memory of Cloudflare docs, unverified; traffic-bot uses ≈ 10–15 GraphQL calls per 10 min |
 | AWS CloudWatch free API calls | 1M / month | From code comments, unverified; traffic-bot uses ≈ 16k / month |
 | OCI SDK default retry | 8 attempts / 600 s | Verified with `oci` 2.189.0; traffic-bot now caps it at 3 / 60 s |
-| Telegram rich messages (`sendRichMessage`, Bot API 10.1) | traffic-bot reports, warp-keeper and cfst-ddns messages use it (plain-text fallback); tables, `<details>`, `<mark>` and `<footer>` render on the owner's desktop client | Confirmed by owner, 2026-12-14, with `traffic-bot/tools/rich-sample.py`. Mobile clients not checked; `<tg-time>` renders as red English text, so it is not used |
+| Telegram rich messages (`sendRichMessage`, Bot API 10.1) | traffic-bot reports, warp-keeper and cfst-ddns messages use it (plain-text fallback); tables, `<details>`, `<mark>` and `<footer>` render on the owner's desktop client | Confirmed by owner, 2026-12-14. Mobile clients not checked; `<tg-time>` renders as red English text, so it is not used |
 | Performance baseline | None recorded yet | traffic-bot now logs per-provider time each round; collect a day of it |
 | cfst-ddns full scan with two targets | Must finish within `RuntimeMaxSec=30min` | Measured by owner, 2026-10-20: Cloudflare 159–189 s, CloudFront 120 s, shortlist re-test ≈ 50 s — about 5 min for both |
 | cfst-ddns netwatch on the home box | `ss -ti` run as `cfst-ddns` shows TCP info of sing-box's (root's) sockets; sing-box's xmux debug lines carry `outbound/<type>[<tag>]`; a mixed-inbound request logs `inbound connection to <host>:<port>`; journal readable via the `systemd-journal` group | Assumed from iproute2 / sing-box behaviour, not yet seen on the box — check `netwatch.py status` and the `sock` / `sb_ev` / `e2e.ob` columns after the first day |
@@ -137,7 +136,7 @@ Facts the code depends on but cannot show. Update this table when one is confirm
 ### Known limitations
 
 - No automated tests for warp-keeper, brutal-cn and debian-init; changes are verified by hand on a server. cfst-ddns has an offline suite (`cfst-ddns/tests/run.sh`).
-- warp-keeper passes its Telegram and Sonde tokens on the `curl` command line, where other local users can see them in the process list. cfst-ddns passes them on stdin.
+- When warp-keeper binds a WARP+ license key, the key is briefly visible in the process list; its tokens go through stdin.
 
 ## 📚 Documentation
 
@@ -151,7 +150,6 @@ Facts the code depends on but cannot show. Update this table when one is confirm
 - [docs/upsing.md](docs/upsing.md): sing-box installer.
 - [couverture/README.md](couverture/README.md): French coverage checker; how to read the numbers in `couverture/docs/`.
 - [diskfree/README.md](diskfree/README.md): Reclaimable disk space report and cleaner; the rules table.
-- [debian-note.md](debian-note.md): Server notes (Chinese) — reinstall, init, tuning, proxies, PVE.
 
 ## 📄 License
 

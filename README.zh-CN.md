@@ -92,7 +92,6 @@ git am -3 *.patch && rm *.patch && git push && ./update.sh
 ├── brutal-cn.sh      # TCP Brutal rule sync (config at the top of the file)
 ├── debian-init.sh    # Debian 13 setup modules
 ├── upsing.sh         # sing-box .deb installer
-├── debian-note.md    # Server notes (Chinese) behind debian-init
 ├── update.sh         # Update every installed tool
 └── uninstall.sh      # Pick and uninstall tools
 ```
@@ -129,7 +128,7 @@ bash diskfree/tests/run.sh
 | Cloudflare API 限额 | GraphQL 300 次 / 5 分钟，REST 1200 次 / 5 分钟 | 凭记忆，未核实；traffic-bot 每 10 分钟约 10–15 次 GraphQL |
 | AWS CloudWatch 免费 API 次数 | 100 万次 / 月 | 来自代码注释，未核实；traffic-bot 每月约 1.6 万次 |
 | OCI SDK 默认重试 | 8 次 / 600 秒 | 已用 `oci` 2.189.0 核实；traffic-bot 现在限制为 3 次 / 60 秒 |
-| Telegram rich message（`sendRichMessage`，Bot API 10.1） | traffic-bot 播报、warp-keeper 和 cfst-ddns 的消息都用它发（发不出去时退回纯文本）；表格、`<details>`、`<mark>`、`<footer>` 在 owner 的桌面客户端上正常显示 | owner 2026-12-14 用 `traffic-bot/tools/rich-sample.py` 确认。手机客户端没看过；`<tg-time>` 显示成红色英文，所以不用 |
+| Telegram rich message（`sendRichMessage`，Bot API 10.1） | traffic-bot 播报、warp-keeper 和 cfst-ddns 的消息都用它发（发不出去时退回纯文本）；表格、`<details>`、`<mark>`、`<footer>` 在 owner 的桌面客户端上正常显示 | owner 2026-12-14 确认。手机客户端没看过；`<tg-time>` 显示成红色英文，所以不用 |
 | 性能基线 | 还没有记录 | traffic-bot 现在每轮记录各来源耗时；收集一天的数据 |
 | cfst-ddns 两个目标的全量扫描 | 必须在 `RuntimeMaxSec=30min` 内跑完 | 仓库主人实测，2026-10-20：Cloudflare 159–189 秒、CloudFront 120 秒、复测榜单约 50 秒，两个目标合计约 5 分钟 |
 | 家里那台机器上的 cfst-ddns netwatch | 以 `cfst-ddns` 用户运行的 `ss -ti` 能看到 sing-box（root）连接的 TCP 信息；sing-box 的 xmux 调试行带 `outbound/类型[标签]`；mixed 入站的请求会记 `inbound connection to 主机:端口`；靠 `systemd-journal` 组能读 journal | 按 iproute2 / sing-box 的行为推断，还没在那台机器上见到——第一天后看 `netwatch.py status` 和 `sock` / `sb_ev` / `e2e.ob` 有没有数据 |
@@ -137,7 +136,7 @@ bash diskfree/tests/run.sh
 ### 已知局限
 
 - warp-keeper、brutal-cn、debian-init 没有自动化测试，改动靠在服务器上手动验证。cfst-ddns 有离线测试（`cfst-ddns/tests/run.sh`）。
-- warp-keeper 把 Telegram 和 Sonde 的 token 写在 `curl` 命令行里，本机其他用户能在进程列表里看到。cfst-ddns 改为经标准输入传递。
+- warp-keeper 绑定 WARP+ 许可证密钥的那一刻，密钥会出现在进程列表里；各种 token 都经标准输入传递。
 
 ## 📚 文档地图
 
@@ -151,7 +150,6 @@ bash diskfree/tests/run.sh
 - [docs/upsing.zh-CN.md](docs/upsing.zh-CN.md)：sing-box 安装脚本。
 - [couverture/README.zh-CN.md](couverture/README.zh-CN.md)：法语覆盖率检查；怎么读数字见 `couverture/docs/`。
 - [diskfree/README.zh-CN.md](diskfree/README.zh-CN.md)：可释放空间报告和清理；规则表。
-- [debian-note.md](debian-note.md)：服务器笔记——重装、初始化、调优、代理、PVE。
 
 ## 📄 许可
 
